@@ -1,0 +1,286 @@
+# Paste these three MFNode field contents into the MazeLineBot_R2027a_v5 node in your existing .wbt.
+
+# Sensor fields: frontSensorRow, middleSensorRow, rearSensorRow. Each row has 7 DistanceSensor nodes.
+
+frontSensorRow [
+  DistanceSensor {
+    name "front_0"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.054 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "front_1"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.036 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "front_2"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.018 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "front_3"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.000 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "front_4"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 -0.018 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "front_5"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 -0.036 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "front_6"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 -0.054 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+]
+
+middleSensorRow [
+  DistanceSensor {
+    name "middle_0"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.054 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "middle_1"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.036 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "middle_2"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.018 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "middle_3"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.000 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "middle_4"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 -0.018 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "middle_5"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 -0.036 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "middle_6"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 -0.054 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+]
+
+rearSensorRow [
+  DistanceSensor {
+    name "rear_0"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.054 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "rear_1"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.036 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "rear_2"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.018 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "rear_3"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 0.000 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "rear_4"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 -0.018 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "rear_5"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 -0.036 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+  DistanceSensor {
+    name "rear_6"
+    type "infra-red"
+    numberOfRays 1
+    aperture 0.01
+    translation 0 -0.054 0
+    lookupTable [
+      0     1000 0
+      0.010 1000 0
+      0.040 0    0
+      0.080 0    0
+    ]
+  }
+]
+

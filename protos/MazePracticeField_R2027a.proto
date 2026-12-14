@@ -1,0 +1,41 @@
+#VRML_SIM R2027a utf8
+
+# Textured 6.4m x 6.4m orthogonal line-maze floor.
+# Keep MazePractice_Texture.png beside this PROTO file.
+
+PROTO MazePracticeField_R2027a [
+  field SFVec3f translation 0 0 0
+  field SFString name "MazePracticeField"
+]
+{
+  Solid {
+    translation IS translation
+    name IS name
+    contactMaterial "mazeFloor"
+    children [
+      Shape {
+        appearance PBRAppearance {
+          baseColor 1 1 1
+          roughness 1
+          metalness 0
+          baseColorMap ImageTexture {
+            url [ "MazePractice_Texture.png" ]
+            repeatS FALSE
+            repeatT FALSE
+          }
+        }
+        geometry Plane {
+          size 6.4 6.4
+        }
+      }
+    ]
+    boundingObject Pose {
+      translation 0 0 -0.01
+      children [
+        Box {
+          size 6.4 6.4 0.02
+        }
+      ]
+    }
+  }
+}
