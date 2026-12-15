@@ -105,16 +105,16 @@
 // ==========================================
 
 // Proportional gain
-#define LINE_KP 0.035
+#define LINE_KP 0.022
 
 // Derivative gain
-#define LINE_KD 0.0010
+#define LINE_KD 0.00045
 
 // Front sensor preview gain
-#define LINE_PREVIEW_GAIN 0.010
+#define LINE_PREVIEW_GAIN 0.004
 
 // Maximum requested angular velocity (rad/s)
-#define LINE_MAX_ANGULAR_VELOCITY 3.0
+#define LINE_MAX_ANGULAR_VELOCITY 2.0
 
 // Derivative low-pass filter
 #define LINE_DERIVATIVE_FILTER_ALPHA 0.65
@@ -124,7 +124,7 @@
 // ==========================================
 
 // Initial cruise speed
-#define MOTION_CRUISE_SPEED_M_S 0.30
+#define MOTION_CRUISE_SPEED_M_S 0.24
 
 // Minimum normal tracking speed
 #define MOTION_MIN_SPEED_M_S 0.08
@@ -172,8 +172,25 @@
 // JUNCTION ANALYZER CONFIGURATION
 // ==========================================
 
-// Distance traveled while scanning a junction
-#define JUNCTION_SCAN_DISTANCE_MM 40.0
+// Robot geometry in the root Solid coordinate frame.  The drive axle is
+// 60 mm behind the body origin and the front sensor row is 72.5 mm ahead.
+#define DRIVE_AXLE_REARWARD_OFFSET_MM 60.0
+#define FRONT_SENSOR_ROW_FORWARD_OFFSET_MM 72.5
+
+// Measured from the 3072 px texture mapped onto the 6.4 m floor.
+#define MAZE_LINE_WIDTH_MM 25.0
+
+// The first possible-intersection frame sees the leading edge of the branch
+// under the front row.  Move the axle-to-front-row distance plus half the
+// stroke width to place the drive axle at the junction center.
+#define JUNCTION_SCAN_DISTANCE_MM \
+    (DRIVE_AXLE_REARWARD_OFFSET_MM + \
+     FRONT_SENSOR_ROW_FORWARD_OFFSET_MM + \
+     MAZE_LINE_WIDTH_MM / 2.0)
+
+#define JUNCTION_HEADING_KP 4.0
+#define JUNCTION_HEADING_KD 0.20
+#define JUNCTION_HEADING_MAX_ANGULAR_RAD_S 1.5
 
 #define JUNCTION_STRAIGHT_EVIDENCE_DELAY_MM 35.0
 
@@ -181,7 +198,7 @@
 #define JUNCTION_MIN_ROW_HITS 2
 
 // Maximum scan frames before timeout
-#define JUNCTION_SCAN_MAX_FRAMES 500
+#define JUNCTION_SCAN_MAX_FRAMES 3000
 
 // ==========================================
 // TURN CONTROLLER CONFIGURATION
@@ -191,10 +208,10 @@
 #define TURN_BRAKE_DURATION_MS 20.0
 
 // Maximum angular acceleration during pivot
-#define TURN_MAX_ANGULAR_ACCEL_RAD_S2 8.0
+#define TURN_MAX_ANGULAR_ACCEL_RAD_S2 120.0
 
 // Pivot wheel speed limits
-#define TURN_MAX_PIVOT_WHEEL_SPEED_RAD_S 18.0
+#define TURN_MAX_PIVOT_WHEEL_SPEED_RAD_S MAX_WHEEL_ANGULAR_SPEED
 #define TURN_MIN_PIVOT_WHEEL_SPEED_RAD_S 0.8
 
 // Rotation completion tolerance
@@ -212,27 +229,33 @@
 // ==========================================
 
 // Slow forward movement after pivot
-#define TURN_ACQUIRE_SPEED_M_S 0.04
+#define TURN_ACQUIRE_SPEED_M_S 0.030
 
 // Maximum search distance
 #define TURN_ACQUIRE_MAX_DISTANCE_MM 60.0
 
 // Maximum steering correction during acquisition
-#define TURN_ACQUIRE_MAX_ANGULAR_RAD_S 1.5
+#define TURN_ACQUIRE_MAX_ANGULAR_RAD_S 0.65
+
+// When the selected line is not in view, crawl forward while searching a
+// bounded heading arc.  This lets the forward sensor rows reach the outgoing
+// stroke without sweeping the robot away from the junction center.
+#define TURN_ACQUIRE_SEARCH_HALF_ANGLE_RAD 0.16
+#define TURN_ACQUIRE_SEARCH_ANGULAR_RAD_S 0.65
 
 // Middle sensor row centering tolerance
 #define TURN_ACQUIRE_CENTER_TOLERANCE_MM 10.0
-#define TURN_ACQUIRE_ACCEPT_TOLERANCE_MM 10.0
+#define TURN_ACQUIRE_ACCEPT_TOLERANCE_MM 6.0
 #define TURN_ACQUIRE_MEASUREMENT_EPSILON_MM 1.0
-#define TURN_ACQUIRE_ROW_CONSISTENCY_MM 10.0
-#define TURN_ACQUIRE_STABLE_FRAMES 10
+#define TURN_ACQUIRE_ROW_CONSISTENCY_MM 6.0
+#define TURN_ACQUIRE_STABLE_FRAMES 8
 #define TURN_ACQUIRE_DIAGNOSTIC_INTERVAL_MS 100.0
 
 // Consecutive frames required to reacquire line
 #define TURN_ACQUIRE_CONFIRM_FRAMES 5
 
 // Maximum acquisition duration
-#define TURN_ACQUIRE_MAX_DURATION_MS 1500.0
+#define TURN_ACQUIRE_MAX_DURATION_MS 2500.0
 #define LINE_RECOVERY_MAX_DURATION_MS 1500.0
 #define LINE_RECOVERY_MAX_DISTANCE_MM 80.0
 #define LINE_RECOVERY_ANGULAR_RAD_S 0.75

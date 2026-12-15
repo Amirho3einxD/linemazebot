@@ -356,6 +356,9 @@ static bool update_pivot(
 
         controller->centered_frames = 0;
 
+        controller->acquire_search_direction =
+            (int)controller->direction;
+
         controller->state =
             TURN_STATE_ACQUIRING_LINE;
 
@@ -570,37 +573,44 @@ static bool update_line_acquisition(
 
 
     // ======================================
-    // CRAWL FORWARD
+    // CENTER ON THE SELECTED OUTGOING LINE
     // ======================================
 
-    double linearVelocity =
-        TURN_ACQUIRE_SPEED_M_S;
-
-
+    double linearVelocity = 0.0;
     double angularVelocity = 0.0;
-
-
-    // Use line controller correction
-    // whenever a valid line estimate is available.
-
-    if (
+    bool usableLineCommand =
         lineCommand != NULL &&
         lineCommand->valid &&
-        isfinite(lineCommand->angular_velocity_rad_s)
-    ) {
+        isfinite(lineCommand->angular_velocity_rad_s);
 
+    if (usableLineCommand) {
+        /* Advance only after a single line cluster is visible.  The PD line
+           controller steers the sensor rows back to the line; completion
+           still requires both rows to be centered and aligned. */
+        linearVelocity = TURN_ACQUIRE_SPEED_M_S;
         angularVelocity = clamp_value(
             lineCommand->angular_velocity_rad_s,
             -TURN_ACQUIRE_MAX_ANGULAR_RAD_S,
-            TURN_ACQUIRE_MAX_ANGULAR_RAD_S
-        );
-    } else if (!frontValid && !middleValid) {
-        /* After a pivot both forward rows can be between track segments.
-           A bounded lateral sweep lets the sensors search for the selected
-           outgoing line instead of crawling straight forever. */
-        double searchPhase = fmod(
-            controller->state_elapsed_s * 1000.0, 300.0);
-        angularVelocity = searchPhase < 150.0 ? 0.65 : -0.65;
+            TURN_ACQUIRE_MAX_ANGULAR_RAD_S);
+    } else {
+        /* Crawl only a bounded distance while searching.  The junction
+           center is now the pivot point, but the outgoing stroke can still
+           lie beyond the forward sensor row; a slow advance lets the first
+           clean sensor cluster take over steering before the robot crosses
+           the line. */
+        linearVelocity = TURN_ACQUIRE_SPEED_M_S;
+
+        double searchAngle =
+            (rightProgress - leftProgress) * WHEEL_RADIUS_M /
+            WHEEL_TRACK_M;
+        if (searchAngle >= TURN_ACQUIRE_SEARCH_HALF_ANGLE_RAD)
+            controller->acquire_search_direction = -1;
+        else if (searchAngle <= -TURN_ACQUIRE_SEARCH_HALF_ANGLE_RAD)
+            controller->acquire_search_direction = 1;
+
+        angularVelocity =
+            (double)controller->acquire_search_direction *
+            TURN_ACQUIRE_SEARCH_ANGULAR_RAD_S;
     }
 
 

@@ -66,6 +66,8 @@ typedef struct {
     double acquire_start_left;
     double acquire_start_right;
 
+    int acquire_search_direction;
+
     // Time tracking
     double total_elapsed_s;
     double state_elapsed_s;

@@ -53,6 +53,11 @@ typedef struct {
 
     bool recovery_mode;
 
+    // Optional direct linear-speed target used by bounded maneuvers such as
+    // junction centering, where speed is planned from remaining distance.
+    bool speed_override;
+    double target_linear_velocity_m_s;
+
     // Recovery crawls forward while the middle row sees a candidate line,
     // and reverses while searching without a middle-row detection.
     bool recovery_reverse;

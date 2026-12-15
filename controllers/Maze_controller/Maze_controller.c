@@ -62,6 +62,18 @@
 
 #define DEBUG_INTERVAL_STEPS 100
 
+static double normalize_angle_rad(double angle) {
+    return atan2(sin(angle), cos(angle));
+}
+
+static double clamp_value(double value, double minimum, double maximum) {
+    if (value < minimum)
+        return minimum;
+    if (value > maximum)
+        return maximum;
+    return value;
+}
+
 
 // ==========================================
 // EMERGENCY MOTOR STOP
@@ -431,7 +443,10 @@ fflush(stdout);
 
     bool holdForInspection = false;
     bool scanningJunction = false;
+    bool junctionCandidateActive = false;
     bool scanRightFrontCluster = false;
+    double junctionCandidateStartDistance = 0.0;
+    double junctionScanHeading_rad = INITIAL_HEADING_RAD;
     double previousNodeDistance = 0.0;
     RouteExecutionState lastRouteState = routeExecutor.state;
     TurnState lastTurnState = routeExecutor.turnController.state;
@@ -619,6 +634,20 @@ if (stepCounter <= 5 && observationAvailable) {
         if (observationAvailable && !turnActive && !junctionLockoutActive &&
             !lineRecoveryActive && !recoveryCooldownActive) {
 
+            if (intersectionObservation.possibleIntersection) {
+                if (!junctionCandidateActive) {
+                    junctionCandidateActive = true;
+                    junctionCandidateStartDistance =
+                        odometry.pose.distance_mm;
+                    double cardinalStep = MAZE_PI / 2.0;
+                    junctionScanHeading_rad = normalize_angle_rad(
+                        round(odometry.pose.heading_rad / cardinalStep) *
+                        cardinalStep);
+                }
+            } else {
+                junctionCandidateActive = false;
+            }
+
             bool trackerUpdated =
                 intersection_tracker_update(
                     &intersectionTracker,
@@ -639,9 +668,17 @@ if (stepCounter <= 5 && observationAvailable) {
 
                     printf("\nJUNCTION CONFIRMED; scanning exits.\n");
                     junction_analyzer_begin(&junctionAnalyzer,
-                                            odometry.pose.distance_mm);
+                                            junctionCandidateActive
+                                                ? junctionCandidateStartDistance
+                                                : odometry.pose.distance_mm);
                     scanningJunction = true;
+                    junctionCandidateActive = false;
                     scanRightFrontCluster = false;
+                    printf("JUNCTION CENTERING: target=%.1f mm axle-from-front-sensors=%.1f mm heading=%.3f rad\n",
+                           JUNCTION_SCAN_DISTANCE_MM,
+                           DRIVE_AXLE_REARWARD_OFFSET_MM +
+                               FRONT_SENSOR_ROW_FORWARD_OFFSET_MM,
+                           junctionScanHeading_rad);
                 }
 
 
@@ -694,9 +731,10 @@ if (stepCounter <= 5 && observationAvailable) {
                 scanRightFrontCluster = true;
 
             if (stepCounter - lastScanLogStep >= 100) {
-                printf("JUNCTION SCAN DISTANCE: %.1f mm\n",
+                printf("JUNCTION SCAN DISTANCE: %.1f mm heading=%.3f rad\n",
                        odometry.pose.distance_mm -
-                       junctionAnalyzer.start_distance_mm);
+                       junctionAnalyzer.start_distance_mm,
+                       odometry.pose.heading_rad);
                 printf("JUNCTION SCAN MASKS: F=%02X M=%02X R=%02X\n",
                        intersectionObservation.activeMask[ROW_FRONT],
                        intersectionObservation.activeMask[ROW_MIDDLE],
@@ -715,6 +753,7 @@ if (stepCounter <= 5 && observationAvailable) {
                                          &junctionAnalysis) &&
                 junctionAnalysis.complete) {
                 scanningJunction = false;
+                junctionCandidateActive = false;
                 if (!junctionAnalysis.aborted) {
                     if (scanRightFrontCluster &&
                         !junctionAnalysis.right_evidence) {
@@ -914,7 +953,7 @@ if (stepCounter <= 5 && observationAvailable) {
                 lastValidLineCommand = lineCommand;
         }
 
-        if (!scanningJunction &&
+        if (!scanningJunction && !junctionCandidateActive &&
             routeExecutor.state == ROUTE_STATE_FOLLOWING_EDGE &&
             !lineCommand.valid) {
             if (!lineRecoveryActive && !lineLossLatched) {
@@ -1009,8 +1048,47 @@ if (stepCounter <= 5 && observationAvailable) {
                                 LINE_RECOVERY_ANGULAR_RAD_S));
             activeLineCommand = &recoveryCommand;
         }
-        if (scanningJunction && lastValidLineCommand.valid)
-            activeLineCommand = &lastValidLineCommand;
+        if (scanningJunction || junctionCandidateActive) {
+            /* Keep the incoming cardinal heading while the front sensor row
+               crosses the junction.  Plan speed from remaining distance so
+               the drive axle, rather than the forward sensor row, reaches
+               the junction center before the pivot. */
+            double scanStartDistance = scanningJunction
+                ? junctionAnalyzer.start_distance_mm
+                : junctionCandidateStartDistance;
+            double scanDistance = fmax(
+                0.0,
+                odometry.pose.distance_mm - scanStartDistance);
+            double remainingDistance_mm =
+                JUNCTION_SCAN_DISTANCE_MM - scanDistance;
+            if (remainingDistance_mm < 0.0)
+                remainingDistance_mm = 0.0;
+            double scanSpeed = sqrt(
+                2.0 * MOTION_MAX_DECEL_M_S2 *
+                remainingDistance_mm / 1000.0);
+            if (scanSpeed > MOTION_CRUISE_SPEED_M_S)
+                scanSpeed = MOTION_CRUISE_SPEED_M_S;
+
+            double headingError = normalize_angle_rad(
+                junctionScanHeading_rad - odometry.pose.heading_rad);
+            double headingCorrection =
+                JUNCTION_HEADING_KP * headingError -
+                JUNCTION_HEADING_KD *
+                    odometry.pose.angular_velocity_rad_s;
+
+            recoveryCommand.valid = true;
+            recoveryCommand.used_fallback = true;
+            recoveryCommand.recovery_mode = false;
+            recoveryCommand.speed_override = true;
+            recoveryCommand.target_linear_velocity_m_s = scanSpeed;
+            recoveryCommand.lateral_error_mm = 0.0;
+            recoveryCommand.preview_error_mm = 0.0;
+            recoveryCommand.angular_velocity_rad_s = clamp_value(
+                headingCorrection,
+                -JUNCTION_HEADING_MAX_ANGULAR_RAD_S,
+                JUNCTION_HEADING_MAX_ANGULAR_RAD_S);
+            activeLineCommand = &recoveryCommand;
+        }
         else if (straightDepartureActive) {
             if (lineCommand.valid) {
                 straightDepartureActive = false;

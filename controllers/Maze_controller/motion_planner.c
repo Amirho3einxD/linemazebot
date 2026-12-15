@@ -146,12 +146,21 @@ bool motion_planner_update(
         // Initial cruise speed
         // ----------------------------------
 
-        targetLinearVelocity =
-            lineCommand->recovery_mode
-                ? (lineCommand->recovery_reverse
-                       ? -TURN_ACQUIRE_SPEED_M_S
-                       : TURN_ACQUIRE_SPEED_M_S)
-                : MOTION_CRUISE_SPEED_M_S;
+        if (lineCommand->speed_override) {
+            if (!isfinite(lineCommand->target_linear_velocity_m_s))
+                return false;
+            targetLinearVelocity = clamp_value(
+                lineCommand->target_linear_velocity_m_s,
+                -MOTION_CRUISE_SPEED_M_S,
+                MOTION_CRUISE_SPEED_M_S);
+        } else {
+            targetLinearVelocity =
+                lineCommand->recovery_mode
+                    ? (lineCommand->recovery_reverse
+                           ? -TURN_ACQUIRE_SPEED_M_S
+                           : TURN_ACQUIRE_SPEED_M_S)
+                    : MOTION_CRUISE_SPEED_M_S;
+        }
 
 
         // ----------------------------------
@@ -173,7 +182,8 @@ bool motion_planner_update(
             deviationFactor;
 
 
-        targetLinearVelocity *= speedFactor;
+        if (!lineCommand->speed_override)
+            targetLinearVelocity *= speedFactor;
 
 
         // ----------------------------------
@@ -182,6 +192,7 @@ bool motion_planner_update(
 
         if (
             !lineCommand->recovery_mode &&
+            !lineCommand->speed_override &&
             targetLinearVelocity <
             MOTION_MIN_SPEED_M_S
         ) {
