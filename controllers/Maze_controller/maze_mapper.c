@@ -236,6 +236,37 @@ bool maze_mapper_set_exit_state(
 }
 
 
+bool maze_mapper_set_exit_heading(
+    MazeMap *map,
+    uint16_t nodeId,
+    MazeDirection direction,
+    double heading_rad
+) {
+
+    if (
+        map == NULL ||
+        nodeId >= map->nodeCount ||
+        direction > DIRECTION_WEST ||
+        !isfinite(heading_rad)
+    ) {
+        return false;
+    }
+
+    MazeNode *node = &map->nodes[nodeId];
+    if (!node->active)
+        return false;
+
+    while (heading_rad > MAZE_PI)
+        heading_rad -= 2.0 * MAZE_PI;
+    while (heading_rad < -MAZE_PI)
+        heading_rad += 2.0 * MAZE_PI;
+
+    node->exitHeading_rad[direction] = heading_rad;
+    node->hasExitHeading[direction] = true;
+    return true;
+}
+
+
 // ==========================================
 // CONVERT RELATIVE TO ABSOLUTE DIRECTION
 // ==========================================
@@ -333,23 +364,28 @@ bool maze_mapper_record_edge(
         MazeEdge *existing = &map->edges[fromEdge];
 
         if (
-            !existing->active ||
-            !(
-                (
-                    existing->fromNode == fromNode &&
-                    existing->toNode == toNode &&
-                    existing->fromDirection == fromDirection &&
-                    existing->toDirection == toDirection
-                )
-                ||
-                (
-                    existing->fromNode == toNode &&
-                    existing->toNode == fromNode &&
-                    existing->fromDirection == toDirection &&
-                    existing->toDirection == fromDirection
-                )
-            )
+            !existing->active
         ) {
+            return false;
+        }
+
+        // Allow reverse traversal during speed-run return:
+        // If both endpoints match the edge endpoints (in either direction),
+        // accept the traversal.
+        bool isForward = (
+            existing->fromNode == fromNode &&
+            existing->toNode == toNode &&
+            existing->fromDirection == fromDirection &&
+            existing->toDirection == toDirection
+        );
+        bool isReverse = (
+            existing->fromNode == toNode &&
+            existing->toNode == fromNode &&
+            existing->fromDirection == toDirection &&
+            existing->toDirection == fromDirection
+        );
+
+        if (!isForward && !isReverse) {
             return false;
         }
 
@@ -372,6 +408,58 @@ bool maze_mapper_record_edge(
     // ======================================
     // REJECT DIRECTION CONFLICTS
     // ======================================
+
+    // Allow reverse traversal during speed-run return.
+    // Case 1: both endpoints have edges pointing to the same edge ID.
+    if (
+        fromEdge >= 0 &&
+        toEdge >= 0 &&
+        fromEdge == toEdge &&
+        fromEdge < map->edgeCount
+    ) {
+        // Edge already exists with matching endpoints - accept the traversal
+        MazeEdge *existing = &map->edges[fromEdge];
+        existing->length_mm +=
+            (length_mm - existing->length_mm) /
+            (double)(existing->lengthSamples + 1);
+        if (existing->lengthSamples < UINT32_MAX)
+            existing->lengthSamples++;
+        existing->traversalCount++;
+        from->exitState[fromDirection] = EXIT_OPEN;
+        to->exitState[toDirection] = EXIT_OPEN;
+        *edgeId = existing->id;
+        return true;
+    }
+
+    // Case 2: source has no edge in departure direction, but destination
+    // has an edge in arrival direction (reverse traversal of an edge
+    // recorded during exploration). If the edge at toEdge connects the
+    // same two nodes, accept it.
+    if (
+        fromEdge < 0 &&
+        toEdge >= 0 &&
+        toEdge < map->edgeCount
+    ) {
+        MazeEdge *existing = &map->edges[toEdge];
+        if (
+            existing->active &&
+            (
+                (existing->fromNode == fromNode && existing->toNode == toNode) ||
+                (existing->fromNode == toNode && existing->toNode == fromNode)
+            )
+        ) {
+            existing->length_mm +=
+                (length_mm - existing->length_mm) /
+                (double)(existing->lengthSamples + 1);
+            if (existing->lengthSamples < UINT32_MAX)
+                existing->lengthSamples++;
+            existing->traversalCount++;
+            from->exitState[fromDirection] = EXIT_OPEN;
+            to->exitState[toDirection] = EXIT_OPEN;
+            *edgeId = existing->id;
+            return true;
+        }
+    }
 
     if (
         fromEdge >= 0 ||

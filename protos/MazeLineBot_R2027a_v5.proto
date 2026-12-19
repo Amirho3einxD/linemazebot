@@ -42,7 +42,6 @@ PROTO MazeLineBot_R2027a_v5 [
           coordIndex [
             28 0 1 -1 28 1 2 -1 28 2 3 -1 28 3 4 -1 28 4 5 -1 28 5 6 -1 28 6 7 -1 28 7 8 -1 28 8 9 -1 28 9 10 -1 28 10 11 -1 28 11 12 -1 28 12 13 -1 28 13 0 -1 29 15 14 -1 29 16 15 -1 29 17 16 -1 29 18 17 -1 29 19 18 -1 29 20 19 -1 29 21 20 -1 29 22 21 -1 29 23 22 -1 29 24 23 -1 29 25 24 -1 29 26 25 -1 29 27 26 -1 29 14 27 -1 0 14 15 1 -1 1 15 16 2 -1 2 16 17 3 -1 3 17 18 4 -1 4 18 19 5 -1 5 19 20 6 -1 6 20 21 7 -1 7 21 22 8 -1 8 22 23 9 -1 9 23 24 10 -1 10 24 25 11 -1 11 25 26 12 -1 12 26 27 13 -1 13 27 14 0 -1
           ]
-          solid TRUE
           convex FALSE
           creaseAngle 0.35
         }
@@ -101,19 +100,33 @@ PROTO MazeLineBot_R2027a_v5 [
         } ]
       }
 
-      # Rear motor housings; symmetric about Y=0.
+      # Rear motor housings & brackets; symmetric about Y=0, aligned with 4 cm wheels (Z=20 mm).
       Transform {
-        translation -0.060 0.037 0.035
+        translation -0.060 0.037 0.020
         children [ Shape {
           appearance PBRAppearance { baseColor 0.48 0.51 0.55 roughness 0.48 metalness 0.25 }
-          geometry Box { size 0.052 0.026 0.034 }
+          geometry Box { size 0.052 0.024 0.024 }
         } ]
       }
       Transform {
-        translation -0.060 -0.037 0.035
+        translation -0.060 -0.037 0.020
         children [ Shape {
           appearance PBRAppearance { baseColor 0.48 0.51 0.55 roughness 0.48 metalness 0.25 }
-          geometry Box { size 0.052 0.026 0.034 }
+          geometry Box { size 0.052 0.024 0.024 }
+        } ]
+      }
+      Transform {
+        translation -0.060 0.037 0.043
+        children [ Shape {
+          appearance PBRAppearance { baseColor 0.40 0.43 0.47 roughness 0.48 metalness 0.28 }
+          geometry Box { size 0.040 0.018 0.022 }
+        } ]
+      }
+      Transform {
+        translation -0.060 -0.037 0.043
+        children [ Shape {
+          appearance PBRAppearance { baseColor 0.40 0.43 0.47 roughness 0.48 metalness 0.28 }
+          geometry Box { size 0.040 0.018 0.022 }
         } ]
       }
 
@@ -482,57 +495,57 @@ PROTO MazeLineBot_R2027a_v5 [
             translation 0 -0.030 0
             name "front_0"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 -0.020 0
             name "front_1"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 -0.010 0
             name "front_2"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.000 0
             name "front_3"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.010 0
             name "front_4"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.020 0
             name "front_5"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.030 0
             name "front_6"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
         ]
       }
@@ -546,57 +559,57 @@ PROTO MazeLineBot_R2027a_v5 [
             translation 0 -0.030 0
             name "middle_0"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 -0.020 0
             name "middle_1"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 -0.010 0
             name "middle_2"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.000 0
             name "middle_3"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.010 0
             name "middle_4"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.020 0
             name "middle_5"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.030 0
             name "middle_6"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
         ]
       }
@@ -610,59 +623,72 @@ PROTO MazeLineBot_R2027a_v5 [
             translation 0 -0.030 0
             name "rear_0"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 -0.020 0
             name "rear_1"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 -0.010 0
             name "rear_2"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.000 0
             name "rear_3"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.010 0
             name "rear_4"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.020 0
             name "rear_5"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
           DistanceSensor {
             translation 0 0.030 0
             name "rear_6"
             type "infra-red"
-            numberOfRays 1
-            aperture 0.01
-            lookupTable [ 0 1000 0, 0.010 1000 0, 0.040 0 0, 0.080 0 0 ]
+            numberOfRays 7
+            aperture 1.12
+            lookupTable [ 0 1000 0, 0.012 1000 0, 0.040 0 0, 0.080 0 0 ]
           }
         ]
+      }
+
+      # ------------------------------------------------------------------
+      # 6-axis IMU (ICM-42688 / IM-621): Gyroscope + Accelerometer
+      # Mounted at main MCU/PCB center; +X front, +Y left, +Z up.
+      # ------------------------------------------------------------------
+      Gyro {
+        translation -0.020 0 0.068
+        name "imu gyro"
+      }
+      Accelerometer {
+        translation -0.020 0 0.068
+        name "imu accelerometer"
       }
 
       # ------------------------------------------------------------------
@@ -716,19 +742,20 @@ PROTO MazeLineBot_R2027a_v5 [
       }
 
       # ------------------------------------------------------------------
-      # Rear-left drive wheel. Wheel track = 124 mm; 2 mm side clearance from chassis.
+      # Rear-left drive wheel (diameter = 40 mm / 4 cm, radius = 20 mm).
+      # Wheel track = 124 mm; axle Z = 20 mm so tire bottom touches floor Z = 0.
       # ------------------------------------------------------------------
       HingeJoint {
         jointParameters HingeJointParameters {
-          anchor -0.060 0.062 0.035
+          anchor -0.060 0.062 0.020
           axis 0 1 0
         }
         device [
-          RotationalMotor { name "left wheel motor" maxVelocity 35 maxTorque 2.5 }
+          RotationalMotor { name "left wheel motor" maxVelocity 140 maxTorque 3.0 }
           PositionSensor { name "left wheel encoder" }
         ]
         endPoint Solid {
-          translation -0.060 0.062 0.035
+          translation -0.060 0.062 0.020
           name "left rear wheel"
           contactMaterial "mazeTire"
           children [
@@ -737,20 +764,20 @@ PROTO MazeLineBot_R2027a_v5 [
               children [
                 Shape {
                   appearance PBRAppearance { baseColor 0.09 0.09 0.11 roughness 0.95 }
-                  geometry Cylinder { radius 0.035 height 0.020 subdivision 40 }
+                  geometry Cylinder { radius 0.020 height 0.016 subdivision 40 }
                 }
                 Transform {
-                  translation 0 0 -0.0108
+                  translation 0 0 -0.0088
                   children [ Shape {
                     appearance PBRAppearance { baseColor 1.0 0.28 0.02 roughness 0.35 metalness 0.25 }
-                    geometry Cylinder { radius 0.018 height 0.002 subdivision 32 }
+                    geometry Cylinder { radius 0.011 height 0.002 subdivision 32 }
                   } ]
                 }
                 Transform {
-                  translation 0 0 -0.0123
+                  translation 0 0 -0.0103
                   children [ Shape {
                     appearance PBRAppearance { baseColor 1.0 0.85 0.20 metalness 0.45 roughness 0.30 }
-                    geometry Cylinder { radius 0.006 height 0.003 subdivision 32 }
+                    geometry Cylinder { radius 0.004 height 0.003 subdivision 32 }
                   } ]
                 }
               ]
@@ -758,24 +785,24 @@ PROTO MazeLineBot_R2027a_v5 [
           ]
           boundingObject Pose {
             rotation 1 0 0 1.570796
-            children [ Cylinder { radius 0.035 height 0.020 subdivision 32 } ]
+            children [ Cylinder { radius 0.020 height 0.016 subdivision 32 } ]
           }
-          physics Physics { density -1 mass 0.045 }
+          physics Physics { density -1 mass 0.028 }
         }
       }
 
-      # Rear-right drive wheel; mirrored exactly across Y=0.
+      # Rear-right drive wheel (diameter = 40 mm / 4 cm, radius = 20 mm); mirrored across Y=0.
       HingeJoint {
         jointParameters HingeJointParameters {
-          anchor -0.060 -0.062 0.035
+          anchor -0.060 -0.062 0.020
           axis 0 1 0
         }
         device [
-          RotationalMotor { name "right wheel motor" maxVelocity 35 maxTorque 2.5 }
+          RotationalMotor { name "right wheel motor" maxVelocity 140 maxTorque 3.0 }
           PositionSensor { name "right wheel encoder" }
         ]
         endPoint Solid {
-          translation -0.060 -0.062 0.035
+          translation -0.060 -0.062 0.020
           name "right rear wheel"
           contactMaterial "mazeTire"
           children [
@@ -784,20 +811,20 @@ PROTO MazeLineBot_R2027a_v5 [
               children [
                 Shape {
                   appearance PBRAppearance { baseColor 0.09 0.09 0.11 roughness 0.95 }
-                  geometry Cylinder { radius 0.035 height 0.020 subdivision 40 }
+                  geometry Cylinder { radius 0.020 height 0.016 subdivision 40 }
                 }
                 Transform {
-                  translation 0 0 0.0108
+                  translation 0 0 0.0088
                   children [ Shape {
                     appearance PBRAppearance { baseColor 0.02 0.65 1.0 roughness 0.35 metalness 0.25 }
-                    geometry Cylinder { radius 0.018 height 0.002 subdivision 32 }
+                    geometry Cylinder { radius 0.011 height 0.002 subdivision 32 }
                   } ]
                 }
                 Transform {
-                  translation 0 0 0.0123
+                  translation 0 0 0.0103
                   children [ Shape {
                     appearance PBRAppearance { baseColor 0.85 0.95 1.0 metalness 0.45 roughness 0.30 }
-                    geometry Cylinder { radius 0.006 height 0.003 subdivision 32 }
+                    geometry Cylinder { radius 0.004 height 0.003 subdivision 32 }
                   } ]
                 }
               ]
@@ -805,9 +832,9 @@ PROTO MazeLineBot_R2027a_v5 [
           ]
           boundingObject Pose {
             rotation 1 0 0 1.570796
-            children [ Cylinder { radius 0.035 height 0.020 subdivision 32 } ]
+            children [ Cylinder { radius 0.020 height 0.016 subdivision 32 } ]
           }
-          physics Physics { density -1 mass 0.045 }
+          physics Physics { density -1 mass 0.028 }
         }
       }
     ]
@@ -825,9 +852,11 @@ PROTO MazeLineBot_R2027a_v5 [
       ]
     }
 
+    # Low center of mass positioned over rear motor/battery bay for 4 cm drive wheels
     physics Physics {
       density -1
       mass 0.45
+      centerOfMass [ -0.032 0 0.028 ]
     }
   }
 }

@@ -1,4 +1,3 @@
-
 #ifndef MAZE_SOLVER_H
 #define MAZE_SOLVER_H
 
@@ -22,7 +21,7 @@ typedef enum {
     // Follow an existing mapped edge
     SOLVER_ACTION_TRAVERSE_KNOWN_EDGE,
 
-    // Return through the DFS parent edge
+    // Return through the DFS parent edge or bounce off a cycle back-edge
     SOLVER_ACTION_BACKTRACK,
 
     // All known exits have been explored
@@ -60,7 +59,7 @@ typedef struct {
 
 
 // ==========================================
-// DFS STATE
+// DFS STATE (SUPPORTS CYCLIC GRAPHS)
 // ==========================================
 
 typedef struct {
@@ -75,11 +74,17 @@ typedef struct {
 
     int16_t parent_edge[MAX_MAZE_NODES];
 
+    // Cycle handling: when a newly explored edge closes a loop into an
+    // already-discovered node, bounce back immediately along that edge.
+    bool must_return_on_back_edge;
+    uint16_t back_edge_target;
+    int16_t back_edge_id;
+
 } MazeDfsSolver;
 
 
 // ==========================================
-// TREMAUX STATE
+// TREMAUX STATE (SUPPORTS CYCLIC GRAPHS)
 // ==========================================
 
 typedef struct {
@@ -87,6 +92,14 @@ typedef struct {
     bool initialized;
 
     uint16_t root_node;
+
+    bool visited[MAX_MAZE_NODES];
+
+    // Genuine Tremaux Rule 1: arriving at an already-visited junction on a
+    // single-marked edge requires immediately turning back on that edge.
+    bool must_turn_back;
+    uint16_t last_from_node;
+    int16_t last_edge_id;
 
 } MazeTremauxSolver;
 
@@ -126,6 +139,15 @@ bool maze_solver_dfs_select(
 bool maze_solver_tremaux_init(
     MazeTremauxSolver *solver,
     uint16_t rootNode
+);
+
+
+bool maze_solver_tremaux_register_traversal(
+    MazeTremauxSolver *solver,
+    const MazeMap *map,
+    uint16_t fromNode,
+    uint16_t toNode,
+    uint16_t connectingEdge
 );
 
 

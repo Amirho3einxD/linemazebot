@@ -7,16 +7,31 @@ EXTERNPROTO "../protos/MazeLineBot_R2027a_v5.proto"
 
 WorldInfo {
   basicTimeStep 1
+  contactProperties [
+    ContactProperties {
+      material1 "mazeFloor"
+      material2 "mazeTire"
+      coulombFriction [ 1.8 ]
+      bounce 0
+    }
+    ContactProperties {
+      material1 "mazeFloor"
+      material2 "mazeSkid"
+      coulombFriction [ 0.05 ]
+      bounce 0
+    }
+  ]
 }
 Viewpoint {
-  orientation -0.45177660354967697 -0.0036248553355956972 0.8921237363218816 3.096718591450775
-  position 4.325049556470114 -0.2979221394289306 5.7066072210307945
+  orientation 0.5773502691896258 -0.5773502691896258 -0.5773502691896258 4.188785307179587
+  position 1.9401880337984272e-05 1.9401935202370432e-05 12.86153285993242
 }
 TexturedBackground {
 }
 TexturedBackgroundLight {
 }
 MazePracticeField_R2027a {
+  name "13_field"
 }
 MazeLineBot_R2027a_v5 {
   hidden position_0_0 -5.3167197597278846e-12

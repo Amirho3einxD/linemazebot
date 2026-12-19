@@ -65,6 +65,31 @@
 ###
 ###-----------------------------------------------------------------------------
 
+### Multi-file C controller sources (standard Webots modular build)
+C_SOURCES = \
+	Maze_controller.c \
+	robot_devices.c \
+	sensors.c \
+	line_estimator.c \
+	intersection_detector.c \
+	intersection_tracker.c \
+	junction_analyzer.c \
+	odometry.c \
+	line_controller.c \
+	motion_planner.c \
+	motor_control.c \
+	maze_mapper.c \
+	maze_solver.c \
+	maze_solver_dfs.c \
+	maze_solver_tremaux.c \
+	path_planner.c \
+	navigation.c \
+	turn_controller.c \
+	route_executor.c \
+	route_memory.c
+
+CFLAGS = -Wall -Wextra
+
 ### Do not modify: this includes Webots global Makefile.include
 null :=
 space := $(null) $(null)

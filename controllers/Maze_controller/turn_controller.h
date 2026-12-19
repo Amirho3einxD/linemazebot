@@ -1,4 +1,3 @@
-
 #ifndef TURN_CONTROLLER_H
 #define TURN_CONTROLLER_H
 
@@ -13,8 +12,8 @@
 // TURN DIRECTION
 // ==========================================
 
-// Positive = LEFT
-// Negative = RIGHT
+// Positive = LEFT (CCW)
+// Negative = RIGHT (CW)
 
 typedef enum {
 
@@ -55,29 +54,38 @@ typedef struct {
 
     TurnDirection direction;
 
-    // Requested rotation angle
+    // Requested rotation angle (positive, radians)
     double target_angle_rad;
 
-    // Starting encoder readings for pivot
+    // Turn radius (0.0 = in-place pivot, >0 = smooth forward arc turn in mm)
+    double turn_radius_mm;
+
+    // Starting encoder readings for pivot/arc (encoder fallback)
     double pivot_start_left;
     double pivot_start_right;
+    bool pivot_origin_captured;
 
-    // Starting encoder readings for acquisition
-    double acquire_start_left;
-    double acquire_start_right;
+    // Anti-lock controlled braking state and rest-velocity detection
+    double brake_linear_velocity_m_s;
+    double brake_zero_elapsed_s;
+    double brake_prev_left;
+    double brake_prev_right;
+    bool brake_prev_valid;
 
-    int acquire_search_direction;
+    // Trapezoidal pivot angular speed state (rad/s)
+    double current_pivot_angular_rad_s;
 
     // Time tracking
     double total_elapsed_s;
     double state_elapsed_s;
 
-    // Rotation information
+    // Rotation progress (positive along requested direction)
     double completed_angle_rad;
+    double gyro_integrated_angle_rad;
+    bool using_imu;
 
     // Line acquisition
     double acquire_distance_mm;
-
     int centered_frames;
     bool failure_reported;
     double diagnostic_elapsed_s;
@@ -120,13 +128,25 @@ void turn_controller_init(
 
 
 // ==========================================
-// START TURN
+// START IN-PLACE PIVOT OR SMOOTH ARC TURN
 // ==========================================
 
 bool turn_controller_start(
     TurnController *controller,
     TurnDirection direction,
     double targetAngle_rad
+);
+
+bool turn_controller_start_arc(
+    TurnController *controller,
+    TurnDirection direction,
+    double targetAngle_rad,
+    double turnRadius_mm
+);
+
+void turn_controller_set_entry_speed(
+    TurnController *controller,
+    double entryLinearVelocity_m_s
 );
 
 

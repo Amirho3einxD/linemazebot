@@ -1,4 +1,3 @@
-
 #ifndef LINE_CONTROLLER_H
 #define LINE_CONTROLLER_H
 
@@ -20,8 +19,14 @@ typedef struct {
 
     // Filtered error derivative
     double filtered_derivative_mm_s;
-    
+
     int previous_source_row;
+
+    // Current linear speed (m/s) for speed-dependent gain scaling
+    double current_speed_m_s;
+
+    // Allow rear CNY70 row as third fallback once outside green start circle
+    bool allow_rear_fallback;
 
 } LineController;
 
@@ -34,43 +39,46 @@ typedef struct {
 
     bool valid;
 
-    // Estimated lateral line position
+    // Estimated lateral line position (mm; +left, -right)
     double lateral_error_mm;
 
-    // Front-to-middle position difference
+    // Geometric heading preview across sensor rows (mm)
     double preview_error_mm;
 
-    // Filtered derivative
+    // Filtered derivative (mm/s)
     double derivative_mm_s;
 
-    // Positive = turn left
-    // Negative = turn right
+    // Positive = turn left, Negative = turn right
     double angular_velocity_rad_s;
 
-    // True when front or rear row was used
-    // instead of the middle row
+    // Optional explicit linear speed cap (<= 0 means use planner default)
+    double speed_limit_m_s;
+
+    // True when front or rear row was used instead of middle row
     bool used_fallback;
 
     bool recovery_mode;
-
-    // Optional direct linear-speed target used by bounded maneuvers such as
-    // junction centering, where speed is planned from remaining distance.
-    bool speed_override;
-    double target_linear_velocity_m_s;
-
-    // Recovery crawls forward while the middle row sees a candidate line,
-    // and reverses while searching without a middle-row detection.
     bool recovery_reverse;
 
 } LineControlCommand;
 
 
 // ==========================================
-// INITIALIZATION
+// INITIALIZATION & CONFIG
 // ==========================================
 
 void line_controller_init(
     LineController *controller
+);
+
+void line_controller_set_rear_fallback(
+    LineController *controller,
+    bool allowRear
+);
+
+void line_controller_set_speed(
+    LineController *controller,
+    double speed_m_s
 );
 
 

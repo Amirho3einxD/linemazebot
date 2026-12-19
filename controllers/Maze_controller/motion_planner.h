@@ -1,4 +1,3 @@
-
 #ifndef MOTION_PLANNER_H
 #define MOTION_PLANNER_H
 
@@ -14,6 +13,9 @@
 typedef struct {
 
     bool initialized;
+
+    // Configurable cruise speed (m/s)
+    double cruise_speed_m_s;
 
     // Current commanded linear velocity
     double current_linear_velocity_m_s;
@@ -50,6 +52,16 @@ typedef struct {
 
 void motion_planner_init(
     MotionPlanner *planner
+);
+
+
+// ==========================================
+// CONFIGURE CRUISE SPEED
+// ==========================================
+
+void motion_planner_set_cruise_speed(
+    MotionPlanner *planner,
+    double cruiseSpeed_m_s
 );
 
 

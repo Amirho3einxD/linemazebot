@@ -1,0 +1,5 @@
+build/release/line_estimator.o: line_estimator.c line_estimator.h \
+ sensors.h robot_devices.h \
+ D:\Barnamz\Webots/include/controller/c/webots/robot.h \
+ D:\Barnamz\Webots/include/controller/c/webots/types.h \
+ D:\Barnamz\Webots/include/controller/c/webots/nodes.h config.h

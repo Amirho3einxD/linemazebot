@@ -1,4 +1,3 @@
-
 #include "navigation.h"
 #include "config.h"
 
@@ -41,94 +40,61 @@ bool navigation_init(
         !isfinite(startY_mm) ||
         startHeading > DIRECTION_WEST
     ) {
-
         return false;
     }
 
-
-    memset(
-        navigation,
-        0,
-        sizeof(*navigation)
-    );
-
-
-    // ======================================
-    // INITIALIZE MAP
-    // ======================================
+    memset(navigation, 0, sizeof(*navigation));
 
     maze_mapper_init(&navigation->map);
 
-
     uint16_t rootNode = 0;
-
     bool created = false;
 
-
-    if (
-        !maze_mapper_add_or_get_node(
+    if (!maze_mapper_add_or_get_node(
             &navigation->map,
             startX_mm,
             startY_mm,
             0.0,
             &rootNode,
-            &created
-        )
-    ) {
-
+            &created)) {
         return false;
     }
 
-
-    // ======================================
-    // INITIALIZE SELECTED SOLVER
-    // ======================================
+    // Preserve the real physical Start node (node 0):
+    // departure corridor is open; the other three sides of the start pad are blocked.
+    for (int d = 0; d < 4; d++) {
+        MazeExitState st =
+            ((MazeDirection)d == startHeading) ? EXIT_OPEN : EXIT_BLOCKED;
+        maze_mapper_set_exit_state(&navigation->map, rootNode, (MazeDirection)d, st);
+    }
 
     if (mode == NAV_MODE_DFS_EXPLORATION) {
-
-        if (
-            !maze_solver_dfs_init(
-                &navigation->dfs,
-                rootNode
-            )
-        ) {
-
+        if (!maze_solver_dfs_init(&navigation->dfs, rootNode))
             return false;
-        }
-    }
-
-
-    else if (mode == NAV_MODE_TREMAUX_EXPLORATION) {
-
-        if (
-            !maze_solver_tremaux_init(
-                &navigation->tremaux,
-                rootNode
-            )
-        ) {
-
+    } else if (mode == NAV_MODE_TREMAUX_EXPLORATION) {
+        if (!maze_solver_tremaux_init(&navigation->tremaux, rootNode))
             return false;
-        }
     }
-
-
-    // ======================================
-    // INITIALIZE NAVIGATION STATE
-    // ======================================
 
     navigation->mode = mode;
-
     navigation->root_node = rootNode;
-
     navigation->current_node = rootNode;
-
     navigation->current_heading = startHeading;
-
     navigation->has_current_node = true;
-    navigation->root_is_virtual = true;
+    navigation->root_is_virtual = false;
+    navigation->goal_found = false;
+    navigation->goal_node = UINT16_MAX;
+    // Outbound (Start -> Goal) explores with trial-and-error; the moment Goal is
+    // found, stop exploring immediately and return directly to Start without error!
+    navigation->continue_exploration_after_goal = false;
+
+    // The robot leaves Start node 0 along startHeading toward the first junction
+    navigation->pending_traversal = true;
+    navigation->pending_from_node = rootNode;
+    navigation->pending_departure_direction = startHeading;
+    navigation->pending_distance_mm = 0.0;
 
     navigation->initialized = true;
-
 
     return true;
 }
@@ -141,51 +107,50 @@ bool navigation_init(
 static bool update_node_exits(
     MazeMap *map,
     uint16_t nodeId,
-    const MazeExitState exits[4]
+    const MazeExitState exits[4],
+    bool isNewNode
 ) {
 
-    if (
-        map == NULL ||
-        exits == NULL
-    ) {
-
+    if (map == NULL || exits == NULL)
         return false;
-    }
 
+    const MazeNode *node = maze_mapper_get_node(map, nodeId);
+    if (node == NULL)
+        return false;
 
     for (int d = 0; d < 4; d++) {
 
         MazeExitState state = exits[d];
 
-
-        if (
-            state < EXIT_UNKNOWN ||
-            state > EXIT_OPEN
-        ) {
-
+        if (state < EXIT_UNKNOWN || state > EXIT_OPEN)
             return false;
-        }
-
-
-        // Unknown does not overwrite existing knowledge.
 
         if (state == EXIT_UNKNOWN)
             continue;
 
-
+        // Never downgrade a previously confirmed EXIT_OPEN or connected edge
+        // to EXIT_BLOCKED (e.g., if a revisit approaches at a slight angle).
         if (
-            !maze_mapper_set_exit_state(
-                map,
-                nodeId,
-                (MazeDirection)d,
-                state
-            )
+            state == EXIT_BLOCKED &&
+            (node->edgeByDirection[d] >= 0 || node->exitState[d] == EXIT_OPEN)
         ) {
-
-            return false;
+            continue;
         }
-    }
 
+        // On revisits to an already-mapped node, never promote an already-confirmed
+        // EXIT_BLOCKED slot to EXIT_OPEN (prevents non-90° Y-junctions approached at
+        // 120° from injecting a phantom 4th exit into an unused cardinal slot!).
+        // EXCEPTION: allow promotion when an edge already exists in that direction
+        // (e.g., during Speed-Run return where the edge was recorded during exploration
+        // but approached from the opposite direction).
+        if (!isNewNode && node->exitState[d] == EXIT_BLOCKED && state == EXIT_OPEN) {
+            if (node->edgeByDirection[d] < 0)
+                continue;
+        }
+
+        if (!maze_mapper_set_exit_state(map, nodeId, (MazeDirection)d, state))
+            return false;
+    }
 
     return true;
 }
@@ -209,116 +174,59 @@ static bool complete_pending_traversal(
         distance_mm <= 0.0 ||
         arrivalHeading > DIRECTION_WEST
     ) {
-
         return false;
     }
 
-
-    uint16_t sourceNode =
-        navigation->pending_from_node;
-
-
-    // The current Maze Mapper does not yet support
-    // a self-loop edge connecting a node to itself.
+    uint16_t sourceNode = navigation->pending_from_node;
 
     if (sourceNode == destinationNode)
         return false;
 
-
-    // Direction from destination back to source.
-
     MazeDirection destinationBackDirection =
-        (MazeDirection)(
-            ((int)arrivalHeading + 2) % 4
-        );
-
-
-    // ======================================
-    // CREATE OR UPDATE EDGE
-    // ======================================
+        (MazeDirection)(((int)arrivalHeading + 2) % 4);
 
     uint16_t edgeId = 0;
 
-
-    if (
-        !maze_mapper_record_edge(
+    if (!maze_mapper_record_edge(
             &navigation->map,
             sourceNode,
             navigation->pending_departure_direction,
             destinationNode,
             destinationBackDirection,
             distance_mm,
-            &edgeId
-        )
-    ) {
-
+            &edgeId)) {
         return false;
     }
 
-
-    // ======================================
-    // MARK EDGE TRAVERSED
-    // ======================================
-
-    if (
-        !maze_mapper_mark_edge_traversed(
-            &navigation->map,
-            edgeId
-        )
-    ) {
-
+    if (!maze_mapper_mark_edge_traversed(&navigation->map, edgeId))
         return false;
-    }
 
-
-    // ======================================
-    // REGISTER DFS DISCOVERY
-    // ======================================
-
-    if (
-        navigation->mode ==
-        NAV_MODE_DFS_EXPLORATION
-    ) {
-
-        if (
-            !maze_solver_dfs_register_discovery(
+    if (navigation->mode == NAV_MODE_DFS_EXPLORATION) {
+        if (!maze_solver_dfs_register_discovery(
                 &navigation->dfs,
                 &navigation->map,
                 sourceNode,
                 destinationNode,
-                edgeId
-            )
-        ) {
-
+                edgeId)) {
             return false;
         }
-    }
-
-
-    // A speed-run route advances after
-    // successfully completing one planned edge.
-
-    if (
-        navigation->mode ==
-        NAV_MODE_SPEED_RUN
-    ) {
-
-        if (
-            navigation->route_step_index >=
-            navigation->speed_route.step_count
-        ) {
-
+    } else if (navigation->mode == NAV_MODE_TREMAUX_EXPLORATION) {
+        if (!maze_solver_tremaux_register_traversal(
+                &navigation->tremaux,
+                &navigation->map,
+                sourceNode,
+                destinationNode,
+                edgeId)) {
             return false;
         }
-
+    } else if (navigation->mode == NAV_MODE_SPEED_RUN) {
+        if (navigation->route_step_index >= navigation->speed_route.step_count)
+            return false;
         navigation->route_step_index++;
     }
 
-
     navigation->pending_traversal = false;
-
     navigation->pending_distance_mm = 0.0;
-
 
     return true;
 }
@@ -333,20 +241,10 @@ static bool select_exploration_action(
     MazeSolverDecision *decision
 ) {
 
-    if (
-        navigation == NULL ||
-        decision == NULL
-    ) {
-
+    if (navigation == NULL || decision == NULL)
         return false;
-    }
 
-
-    if (
-        navigation->mode ==
-        NAV_MODE_DFS_EXPLORATION
-    ) {
-
+    if (navigation->mode == NAV_MODE_DFS_EXPLORATION) {
         return maze_solver_dfs_select(
             &navigation->map,
             &navigation->dfs,
@@ -356,12 +254,7 @@ static bool select_exploration_action(
         );
     }
 
-
-    if (
-        navigation->mode ==
-        NAV_MODE_TREMAUX_EXPLORATION
-    ) {
-
+    if (navigation->mode == NAV_MODE_TREMAUX_EXPLORATION) {
         return maze_solver_tremaux_select(
             &navigation->map,
             &navigation->tremaux,
@@ -370,7 +263,6 @@ static bool select_exploration_action(
             decision
         );
     }
-
 
     return false;
 }
@@ -385,39 +277,21 @@ static bool register_pending_movement(
     const MazeSolverDecision *decision
 ) {
 
-    if (
-        navigation == NULL ||
-        decision == NULL ||
-        !decision->valid
-    ) {
-
+    if (navigation == NULL || decision == NULL || !decision->valid)
         return false;
-    }
-
 
     if (
-        decision->action !=
-            SOLVER_ACTION_EXPLORE_NEW_EXIT &&
-        decision->action !=
-            SOLVER_ACTION_TRAVERSE_KNOWN_EDGE &&
-        decision->action !=
-            SOLVER_ACTION_BACKTRACK
+        decision->action != SOLVER_ACTION_EXPLORE_NEW_EXIT &&
+        decision->action != SOLVER_ACTION_TRAVERSE_KNOWN_EDGE &&
+        decision->action != SOLVER_ACTION_BACKTRACK
     ) {
-
         return true;
     }
 
-
     navigation->pending_traversal = true;
-
-    navigation->pending_from_node =
-        navigation->current_node;
-
-    navigation->pending_departure_direction =
-        decision->absolute_direction;
-
+    navigation->pending_from_node = navigation->current_node;
+    navigation->pending_departure_direction = decision->absolute_direction;
     navigation->pending_distance_mm = 0.0;
-
 
     return true;
 }
@@ -437,89 +311,63 @@ static bool select_speed_run_action(
         decision == NULL ||
         !navigation->speed_route.valid
     ) {
-
         return false;
     }
 
-
-    // --------------------------------------
-    // Route completed
-    // --------------------------------------
-
-    if (
-        navigation->route_step_index >=
-        navigation->speed_route.step_count
-    ) {
-
-        maze_solver_build_terminal_decision(
-            decision,
-            SOLVER_ACTION_FINISHED
-        );
-
+    if (navigation->route_step_index >= navigation->speed_route.step_count) {
+        maze_solver_build_terminal_decision(decision, SOLVER_ACTION_FINISHED);
         return true;
     }
 
-
     const PathStep *step =
-        &navigation->speed_route.steps[
-            navigation->route_step_index
-        ];
+        &navigation->speed_route.steps[navigation->route_step_index];
 
+    // During speed-run return (goal→start), we traverse edges in reverse
+    // compared to exploration (start→goal). Accept if current_node matches
+    // either endpoint.
+    bool traversingForward = (step->from_node == navigation->current_node);
+    bool traversingBackward = (step->to_node == navigation->current_node);
 
-    // --------------------------------------
-    // Verify current node
-    // --------------------------------------
-
-    if (
-        step->from_node !=
-        navigation->current_node
-    ) {
-
+    if (!traversingForward && !traversingBackward) {
         maze_solver_build_terminal_decision(
             decision,
             SOLVER_ACTION_NEEDS_MAP_UPDATE
         );
-
         return true;
     }
 
-
-    // --------------------------------------
-    // Verify mapped edge
-    // --------------------------------------
-
-    const MazeEdge *edge =
-        maze_mapper_get_edge(
-            &navigation->map,
-            step->edge_id
-        );
-
+    const MazeEdge *edge = maze_mapper_get_edge(&navigation->map, step->edge_id);
 
     if (
         edge == NULL ||
-        (
-            edge->fromNode != step->from_node &&
-            edge->toNode != step->from_node
-        )
+        (edge->fromNode != navigation->current_node && edge->toNode != navigation->current_node)
     ) {
-
         maze_solver_build_terminal_decision(
             decision,
             SOLVER_ACTION_NEEDS_MAP_UPDATE
         );
-
         return true;
     }
 
+    // When traversing backward (return direction), reverse the direction
+    // and target node.
+    MazeDirection departureDir = step->direction;
+    uint16_t targetNode = step->to_node;
+
+    if (traversingBackward) {
+        departureDir =
+            (MazeDirection)(((int)step->direction + 2) % 4);
+        targetNode = step->from_node;
+    }
 
     return maze_solver_build_direction_decision(
         decision,
         SOLVER_ACTION_TRAVERSE_KNOWN_EDGE,
         navigation->current_heading,
-        step->direction,
+        departureDir,
         (int16_t)step->edge_id,
         true,
-        step->to_node
+        targetNode
     );
 }
 
@@ -540,51 +388,26 @@ bool navigation_update(
         output == NULL ||
         !navigation->initialized
     ) {
-
         return false;
     }
 
-
-    memset(
-        output,
-        0,
-        sizeof(*output)
-    );
-
-    output->current_node =
-        navigation->current_node;
-
-
-    // ======================================
-    // WAIT FOR CONFIRMED NODE
-    // ======================================
+    memset(output, 0, sizeof(*output));
+    output->current_node = navigation->current_node;
 
     if (!observation->node_confirmed) {
-
         output->valid = true;
-
-        output->status =
-            NAV_STATUS_WAITING_FOR_NODE;
-
+        output->status = NAV_STATUS_WAITING_FOR_NODE;
         return true;
     }
-
-
-    // ======================================
-    // VALIDATE OBSERVATION
-    // ======================================
 
     if (
         !isfinite(observation->x_mm) ||
         !isfinite(observation->y_mm) ||
         observation->heading > DIRECTION_WEST
     ) {
-
         output->status = NAV_STATUS_ERROR;
-
         return false;
     }
-
 
     // ======================================
     // IDENTIFY CURRENT NODE
@@ -592,197 +415,230 @@ bool navigation_update(
 
     uint16_t currentNode = 0;
     bool newNode = false;
+    bool matchedByTopology = false;
+    MazeDirection effectiveArrivalHeading = observation->heading;
 
-    if (navigation->root_is_virtual && !navigation->pending_traversal &&
-        navigation->map.nodeCount == 1 &&
-        navigation->current_node == navigation->root_node) {
-        MazeNode *root = &navigation->map.nodes[navigation->root_node];
-        root->x_mm = observation->x_mm;
-        root->y_mm = observation->y_mm;
-        root->visitCount = 1;
-        root->positionSamples = 1;
-        currentNode = navigation->root_node;
-        navigation->root_is_virtual = false;
-    } else if (
-        !maze_mapper_add_or_get_node(
-            &navigation->map, observation->x_mm, observation->y_mm,
-            MAZE_NODE_MATCH_TOLERANCE_MM, &currentNode, &newNode)) {
-        output->status = NAV_STATUS_ERROR;
-        return false;
+    // Topology-assisted match: if traversing an already-mapped edge (e.g.
+    // during backtracking or speed-run), verify the known destination first.
+    // When traversing in reverse (speed-run return), trust the edge topology
+    // over odometry position since odometry drift can be large over long
+    // distances. The edge topology is ground truth: if we departed from
+    // pending_from_node in pending_departure_direction, the edge tells us
+    // exactly which node we should arrive at.
+    if (navigation->pending_traversal) {
+        int16_t expectedEdge = -1;
+        uint16_t expectedTarget = UINT16_MAX;
+
+        if (maze_solver_get_edge_target(
+                &navigation->map,
+                navigation->pending_from_node,
+                navigation->pending_departure_direction,
+                &expectedEdge,
+                &expectedTarget)) {
+            const MazeNode *targetNode =
+                maze_mapper_get_node(&navigation->map, expectedTarget);
+            if (targetNode != NULL) {
+                // Trust edge topology over odometry: if we know there's an
+                // edge from pending_from_node in pending_departure_direction
+                // leading to expectedTarget, then that's where we are,
+                // regardless of odometry drift.
+                currentNode = expectedTarget;
+                newNode = false;
+                matchedByTopology = true;
+
+                // Align arrival heading to the known edge's stored endpoint
+                // direction so backtracking and Speed-Run never mis-quantize!
+                if (expectedEdge >= 0) {
+                    const MazeEdge *edge = maze_mapper_get_edge(
+                        &navigation->map,
+                        (uint16_t)expectedEdge
+                    );
+                    if (edge != NULL) {
+                        MazeDirection storedBackDir =
+                            (edge->toNode == expectedTarget)
+                                ? edge->toDirection
+                                : edge->fromDirection;
+                        effectiveArrivalHeading =
+                            (MazeDirection)(((int)storedBackDir + 2) % 4);
+                    }
+                }
+            }
+        }
     }
 
+    if (!matchedByTopology) {
+        uint16_t candidateNode = 0;
+        bool foundNearby = maze_mapper_find_node(
+            &navigation->map,
+            observation->x_mm,
+            observation->y_mm,
+            MAZE_NODE_MATCH_TOLERANCE_MM,
+            &candidateNode
+        );
+
+        bool compatibleCandidate = false;
+        if (foundNearby) {
+            compatibleCandidate = true;
+            if (navigation->pending_traversal) {
+                const MazeNode *cand =
+                    maze_mapper_get_node(&navigation->map, candidateNode);
+                MazeDirection backDir =
+                    (MazeDirection)(((int)effectiveArrivalHeading + 2) % 4);
+                if (cand == NULL || candidateNode == navigation->pending_from_node) {
+                    compatibleCandidate = false;
+                } else if (cand->exitState[backDir] == EXIT_BLOCKED) {
+                    compatibleCandidate = false;
+                } else if (cand->edgeByDirection[backDir] >= 0) {
+                    const MazeEdge *e = maze_mapper_get_edge(
+                        &navigation->map,
+                        (uint16_t)cand->edgeByDirection[backDir]
+                    );
+                    if (e == NULL ||
+                        (e->fromNode != navigation->pending_from_node &&
+                         e->toNode != navigation->pending_from_node)) {
+                        compatibleCandidate = false;
+                    }
+                }
+            }
+        }
+
+        if (compatibleCandidate) {
+            currentNode = candidateNode;
+            newNode = false;
+        } else {
+            if (!maze_mapper_add_or_get_node(
+                    &navigation->map,
+                    observation->x_mm,
+                    observation->y_mm,
+                    0.0,
+                    &currentNode,
+                    &newNode)) {
+                output->status = NAV_STATUS_ERROR;
+                return false;
+            }
+        }
+    }
 
     // ======================================
     // COMPLETE PREVIOUS MOVEMENT
     // ======================================
 
     if (navigation->pending_traversal) {
-
-        if (
-            !complete_pending_traversal(
+        if (!complete_pending_traversal(
                 navigation,
                 currentNode,
-                observation->heading,
-                observation->distance_from_previous_mm
-            )
-        ) {
-
+                effectiveArrivalHeading,
+                observation->distance_from_previous_mm)) {
             output->status = NAV_STATUS_ERROR;
-
             return false;
         }
     }
-
 
     // ======================================
     // UPDATE MAP EXIT INFORMATION
     // ======================================
 
-    if (
-        !update_node_exits(
-            &navigation->map,
-            currentNode,
-            observation->exits
-        )
-    ) {
+    MazeExitState alignedExits[4];
+    int headingShift =
+        ((int)effectiveArrivalHeading - (int)observation->heading + 4) % 4;
+    for (int d = 0; d < 4; d++) {
+        alignedExits[(d + headingShift) % 4] = observation->exits[d];
+    }
 
+    if (!update_node_exits(&navigation->map, currentNode, alignedExits, newNode)) {
         output->status = NAV_STATUS_ERROR;
-
         return false;
     }
 
-
     navigation->current_node = currentNode;
-
-    navigation->current_heading =
-        observation->heading;
-
+    navigation->current_heading = effectiveArrivalHeading;
     navigation->has_current_node = true;
 
-
     output->current_node = currentNode;
-
     output->new_node_created = newNode;
 
-
     // ======================================
-    // GOAL DETECTED
+    // GOAL HANDLING
     // ======================================
 
     if (observation->goal_detected) {
+        navigation->goal_found = true;
+        navigation->goal_node = currentNode;
+        output->goal_noted = true;
 
+        if (
+            navigation->mode == NAV_MODE_SPEED_RUN ||
+            !navigation->continue_exploration_after_goal
+        ) {
+            maze_solver_build_terminal_decision(
+                &output->decision,
+                SOLVER_ACTION_FINISHED
+            );
+            output->status = NAV_STATUS_GOAL_REACHED;
+            output->valid = true;
+            return true;
+        }
+    }
+
+    if (
+        navigation->mode == NAV_MODE_SPEED_RUN &&
+        navigation->speed_route.valid &&
+        currentNode == navigation->speed_route.goal_node
+    ) {
         maze_solver_build_terminal_decision(
             &output->decision,
             SOLVER_ACTION_FINISHED
         );
-
-        output->status =
-            NAV_STATUS_GOAL_REACHED;
-
+        output->status = NAV_STATUS_GOAL_REACHED;
         output->valid = true;
-
         return true;
     }
-
 
     // ======================================
     // SELECT NEXT ACTION
     // ======================================
 
     MazeSolverDecision decision = {0};
-
     bool decisionAvailable = false;
 
-
-    if (
-        navigation->mode ==
-        NAV_MODE_SPEED_RUN
-    ) {
-
-        decisionAvailable =
-            select_speed_run_action(
-                navigation,
-                &decision
-            );
+    if (navigation->mode == NAV_MODE_SPEED_RUN) {
+        decisionAvailable = select_speed_run_action(navigation, &decision);
+    } else {
+        decisionAvailable = select_exploration_action(navigation, &decision);
     }
-
-    else {
-
-        decisionAvailable =
-            select_exploration_action(
-                navigation,
-                &decision
-            );
-    }
-
 
     if (!decisionAvailable) {
-
         output->status = NAV_STATUS_ERROR;
-
         return false;
     }
 
-
     output->decision = decision;
-
-
-    // ======================================
-    // HANDLE NAVIGATION RESULT
-    // ======================================
 
     switch (decision.action) {
 
         case SOLVER_ACTION_EXPLORE_NEW_EXIT:
-
         case SOLVER_ACTION_TRAVERSE_KNOWN_EDGE:
-
         case SOLVER_ACTION_BACKTRACK:
-
-            if (
-                !register_pending_movement(
-                    navigation,
-                    &decision
-                )
-            ) {
-
+            if (!register_pending_movement(navigation, &decision)) {
                 output->status = NAV_STATUS_ERROR;
-
                 return false;
             }
-
-            output->status =
-                NAV_STATUS_DECISION_READY;
-
+            output->status = NAV_STATUS_DECISION_READY;
             break;
-
 
         case SOLVER_ACTION_FINISHED:
-
-            output->status =
-                NAV_STATUS_COMPLETE;
-
+            output->status = NAV_STATUS_COMPLETE;
             break;
-
 
         case SOLVER_ACTION_NEEDS_MAP_UPDATE:
-
-            output->status =
-                NAV_STATUS_MAP_INCOMPLETE;
-
+            output->status = NAV_STATUS_MAP_INCOMPLETE;
             break;
 
-
         case SOLVER_ACTION_NONE:
-
         default:
-
-            output->status =
-                NAV_STATUS_ERROR;
-
+            output->status = NAV_STATUS_ERROR;
             return false;
     }
-
 
     output->valid = true;
 
@@ -806,59 +662,90 @@ bool navigation_plan_speed_run(
         !navigation->has_current_node ||
         navigation->pending_traversal
     ) {
-
         return false;
     }
 
-
-    if (
-        !path_planner_find_route(
+    if (!path_planner_find_route(
             &navigation->map,
             navigation->current_node,
             navigation->current_heading,
             goalNode,
             costMode,
-            &navigation->speed_route
-        )
-    ) {
-
+            &navigation->speed_route)) {
         return false;
     }
 
-
     navigation->route_step_index = 0;
-
     navigation->mode = NAV_MODE_SPEED_RUN;
-
 
     return true;
 }
 
 
 // ==========================================
-// GET MAP
+// LAUNCH FIRST DECISION OF SPEED-RUN ROUTE
+// ==========================================
+
+bool navigation_get_next_speed_run_decision(
+    Navigation *navigation,
+    NavigationOutput *output
+) {
+
+    if (
+        navigation == NULL ||
+        output == NULL ||
+        !navigation->initialized ||
+        navigation->mode != NAV_MODE_SPEED_RUN ||
+        !navigation->speed_route.valid
+    ) {
+        return false;
+    }
+
+    memset(output, 0, sizeof(*output));
+    output->current_node = navigation->current_node;
+
+    MazeSolverDecision decision = {0};
+    if (!select_speed_run_action(navigation, &decision)) {
+        output->status = NAV_STATUS_ERROR;
+        return false;
+    }
+
+    output->decision = decision;
+
+    if (decision.action == SOLVER_ACTION_TRAVERSE_KNOWN_EDGE) {
+        if (!register_pending_movement(navigation, &decision)) {
+            output->status = NAV_STATUS_ERROR;
+            return false;
+        }
+        output->status = NAV_STATUS_DECISION_READY;
+    } else if (decision.action == SOLVER_ACTION_FINISHED) {
+        output->status = NAV_STATUS_GOAL_REACHED;
+    } else if (decision.action == SOLVER_ACTION_NEEDS_MAP_UPDATE) {
+        output->status = NAV_STATUS_MAP_INCOMPLETE;
+    } else {
+        output->status = NAV_STATUS_ERROR;
+        return false;
+    }
+
+    output->valid = true;
+    return true;
+}
+
+
+// ==========================================
+// GET MAP AND ROUTE
 // ==========================================
 
 const MazeMap *navigation_get_map(
     const Navigation *navigation
 ) {
 
-    if (
-        navigation == NULL ||
-        !navigation->initialized
-    ) {
-
+    if (navigation == NULL || !navigation->initialized)
         return NULL;
-    }
-
 
     return &navigation->map;
 }
 
-
-// ==========================================
-// GET PLANNED ROUTE
-// ==========================================
 
 const PathPlan *navigation_get_route(
     const Navigation *navigation
@@ -869,17 +756,15 @@ const PathPlan *navigation_get_route(
         !navigation->initialized ||
         !navigation->speed_route.valid
     ) {
-
         return NULL;
     }
-
 
     return &navigation->speed_route;
 }
 
 
 // ==========================================
-// CONVERT ODOMETRY ANGLE TO CARDINAL
+// ODOMETRY <-> CARDINAL CONVERSIONS
 // ==========================================
 
 bool navigation_heading_from_odom(
@@ -887,39 +772,31 @@ bool navigation_heading_from_odom(
     MazeDirection *direction
 ) {
 
-    if (
-        direction == NULL ||
-        !isfinite(heading_rad)
-    ) {
-
+    if (direction == NULL || !isfinite(heading_rad))
         return false;
-    }
 
-
-    // Odometry convention:
-    // 0 rad     = +X = East
-    // +PI / 2   = +Y = North
-    // +PI       = -X = West
-    // -PI / 2   = -Y = South
-
-
-    long counterClockwiseQuarterTurns =
-        lround(
-            heading_rad /
-            (MAZE_PI / 2.0)
-        );
-
-
-    int result =
-        (1 - (int)counterClockwiseQuarterTurns) % 4;
-
+    // 0 = East (+X), +PI/2 = North (+Y), +/-PI = West (-X), -PI/2 = South (-Y)
+    long ccwQuarters = lround(heading_rad / (MAZE_PI / 2.0));
+    int result = (int)ccwQuarters % 4;
 
     if (result < 0)
         result += 4;
 
-
     *direction = (MazeDirection)result;
 
-
     return true;
+}
+
+
+double navigation_cardinal_to_odom_rad(
+    MazeDirection direction
+) {
+
+    switch (direction) {
+        case DIRECTION_EAST:  return 0.0;
+        case DIRECTION_NORTH: return MAZE_PI / 2.0;
+        case DIRECTION_WEST:  return MAZE_PI;
+        case DIRECTION_SOUTH: return -MAZE_PI / 2.0;
+        default:              return 0.0;
+    }
 }

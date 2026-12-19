@@ -16,6 +16,11 @@ typedef struct {
 
     double blackReference[SENSOR_ROW_COUNT][SENSOR_COUNT];
 
+    // Online adaptive ambient-lighting reference (auto-tracks shadows & bright glare!)
+    double liveWhiteRef;
+    double liveBlackRef;
+    bool adaptiveInitialized;
+
 } SensorCalibration;
 
 
@@ -47,7 +52,7 @@ void sensors_calibration_init(
 
 bool sensors_read_frame(
     const RobotDevices *devices,
-    const SensorCalibration *calibration,
+    SensorCalibration *calibration,
     SensorFrame *frame
 );
 

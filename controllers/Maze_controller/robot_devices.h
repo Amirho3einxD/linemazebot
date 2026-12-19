@@ -1,7 +1,7 @@
-
 #ifndef ROBOT_DEVICES_H
 #define ROBOT_DEVICES_H
 
+#include <stdbool.h>
 #include <webots/robot.h>
 #include "config.h"
 
@@ -20,8 +20,19 @@ typedef struct {
     WbDeviceTag leftEncoder;
     WbDeviceTag rightEncoder;
 
-    // 3 x 7 infrared sensors
+    // 3 x 7 CNY70 infrared sensors
     WbDeviceTag sensors[SENSOR_ROW_COUNT][SENSOR_COUNT];
+
+    // 6-axis IMU (ICM-42688 / IM-621): optional in older worlds
+    WbDeviceTag gyro;
+    WbDeviceTag accelerometer;
+
+    bool hasGyro;
+    bool hasAccelerometer;
+
+    // Calibrated stationary gyro Z bias (rad/s)
+    double gyroBiasZ_rad_s;
+    bool gyroCalibrated;
 
 } RobotDevices;
 
@@ -31,6 +42,11 @@ typedef struct {
 // ==========================================
 
 int robot_devices_init(RobotDevices *devices);
+
+bool robot_devices_calibrate_imu(
+    RobotDevices *devices,
+    int samples
+);
 
 
 // ==========================================
@@ -58,13 +74,28 @@ double robot_devices_get_right_encoder(
 
 
 // ==========================================
-// SENSOR INTERFACE
+// SENSOR INTERFACE (CNY70)
 // ==========================================
 
 double robot_devices_get_sensor_value(
     const RobotDevices *devices,
     int row,
     int index
+);
+
+
+// ==========================================
+// IMU INTERFACE (ICM-42688)
+// ==========================================
+
+bool robot_devices_get_gyro_z(
+    const RobotDevices *devices,
+    double *yawRate_rad_s
+);
+
+bool robot_devices_get_accel(
+    const RobotDevices *devices,
+    double accel_m_s2[3]
 );
 
 

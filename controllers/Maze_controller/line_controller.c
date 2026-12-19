@@ -1,4 +1,3 @@
-
 #include "line_controller.h"
 #include "config.h"
 
@@ -46,7 +45,7 @@ static bool estimate_is_usable(
 
 
 // ==========================================
-// INITIALIZE CONTROLLER
+// INITIALIZE & CONFIGURE CONTROLLER
 // ==========================================
 
 void line_controller_init(
@@ -56,13 +55,33 @@ void line_controller_init(
     if (controller == NULL)
         return;
 
-    memset(
-        controller,
-        0,
-        sizeof(*controller)
-    );
-
+    memset(controller, 0, sizeof(*controller));
     controller->previous_source_row = -1;
+    controller->allow_rear_fallback = false;
+}
+
+
+void line_controller_set_rear_fallback(
+    LineController *controller,
+    bool allowRear
+) {
+
+    if (controller == NULL)
+        return;
+
+    controller->allow_rear_fallback = allowRear;
+}
+
+
+void line_controller_set_speed(
+    LineController *controller,
+    double speed_m_s
+) {
+
+    if (controller == NULL)
+        return;
+
+    controller->current_speed_m_s = fmax(0.0, speed_m_s);
 }
 
 
@@ -78,17 +97,14 @@ void line_controller_reset(
         return;
 
     controller->initialized = false;
-
     controller->previous_error_mm = 0.0;
-
     controller->filtered_derivative_mm_s = 0.0;
-
     controller->previous_source_row = -1;
 }
 
 
 // ==========================================
-// MAIN LINE CONTROL
+// MAIN 3-ROW FUSED LINE CONTROL
 // ==========================================
 
 bool line_controller_update(
@@ -105,199 +121,137 @@ bool line_controller_update(
         !isfinite(dt_seconds) ||
         dt_seconds <= 0.0
     ) {
-
         return false;
     }
 
+    memset(command, 0, sizeof(*command));
 
-    memset(
-        command,
-        0,
-        sizeof(*command)
-    );
-
+    bool frontUsable = estimate_is_usable(&estimates->rows[ROW_FRONT]);
+    bool middleUsable = estimate_is_usable(&estimates->rows[ROW_MIDDLE]);
+    bool rearUsable =
+        controller->allow_rear_fallback &&
+        estimate_is_usable(&estimates->rows[ROW_REAR]);
 
     // ======================================
-    // SELECT LINE SOURCE
+    // SELECT PRIMARY LINE SOURCE
     // ======================================
 
     int sourceRow = -1;
+    double error = 0.0;
 
-    const LineEstimate *selectedLine = NULL;
-
-
-    // Middle row has the highest priority
-
-    if (
-        estimate_is_usable(
-            &estimates->rows[ROW_MIDDLE]
-        )
-    ) {
-
+    if (middleUsable) {
         sourceRow = ROW_MIDDLE;
+        error = estimates->rows[ROW_MIDDLE].position_mm;
 
-    }
-
-    // Front row is the first fallback
-
-    else if (
-        estimate_is_usable(
-            &estimates->rows[ROW_FRONT]
-        )
-    ) {
-
+        // Blend middle + front slightly for sub-millimeter centroid smoothness
+        if (
+            frontUsable &&
+            fabs(estimates->rows[ROW_FRONT].position_mm - error) <= 12.0
+        ) {
+            error = 0.65 * error + 0.35 * estimates->rows[ROW_FRONT].position_mm;
+        }
+    } else if (frontUsable) {
         sourceRow = ROW_FRONT;
-
+        error = estimates->rows[ROW_FRONT].position_mm;
+    } else if (rearUsable) {
+        sourceRow = ROW_REAR;
+        error = estimates->rows[ROW_REAR].position_mm;
     }
-
-    // The rear row is mechanically saturated in this robot model and is
-    // diagnostic-only.  Never use it as a control fallback.
-
-
-    // ======================================
-    // NO RELIABLE LINE
-    // ======================================
 
     if (sourceRow < 0) {
-
         line_controller_reset(controller);
-
         return false;
     }
 
-
-    selectedLine = &estimates->rows[sourceRow];
-
-
-    // ======================================
-    // LATERAL ERROR
-    // ======================================
-
-    double error =
-        selectedLine->position_mm;
-
-
     command->lateral_error_mm = error;
-
-    command->used_fallback =
-        sourceRow != ROW_MIDDLE;
-
+    command->used_fallback = (sourceRow != ROW_MIDDLE);
 
     // ======================================
-    // FRONT PREVIEW
+    // GEOMETRIC HEADING PREVIEW ACROSS ROWS
     // ======================================
 
     double preview = 0.0;
 
-    bool frontUsable =
-        estimate_is_usable(
-            &estimates->rows[ROW_FRONT]
-        );
-
-    bool middleUsable =
-        estimate_is_usable(
-            &estimates->rows[ROW_MIDDLE]
-        );
-
-
     if (
-        sourceRow == ROW_MIDDLE &&
+        frontUsable &&
+        rearUsable &&
+        fabs(estimates->rows[ROW_FRONT].position_mm -
+             estimates->rows[ROW_REAR].position_mm) <= 25.0
+    ) {
+        // 20 mm baseline (front - rear): noise-free heading angle indicator
+        preview =
+            estimates->rows[ROW_FRONT].position_mm -
+            estimates->rows[ROW_REAR].position_mm;
+    } else if (
         frontUsable &&
         middleUsable &&
         fabs(estimates->rows[ROW_FRONT].position_mm -
              estimates->rows[ROW_MIDDLE].position_mm) <= 20.0
     ) {
-
+        // Scale 10 mm baseline (front - middle) to match 20 mm baseline
         preview =
-            estimates->rows[ROW_FRONT].position_mm -
-            estimates->rows[ROW_MIDDLE].position_mm;
+            2.0 * (estimates->rows[ROW_FRONT].position_mm -
+                   estimates->rows[ROW_MIDDLE].position_mm);
+    } else if (
+        middleUsable &&
+        rearUsable &&
+        fabs(estimates->rows[ROW_MIDDLE].position_mm -
+             estimates->rows[ROW_REAR].position_mm) <= 20.0
+    ) {
+        preview =
+            2.0 * (estimates->rows[ROW_MIDDLE].position_mm -
+                   estimates->rows[ROW_REAR].position_mm);
     }
-
 
     command->preview_error_mm = preview;
 
-
     // ======================================
-    // RESET DERIVATIVE ON SOURCE CHANGE
+    // DT-INVARIANT FILTERED DERIVATIVE
     // ======================================
 
-    bool sourceChanged =
-        controller->previous_source_row != sourceRow;
+    bool sourceChanged = (controller->previous_source_row != sourceRow);
 
-
-    if (
-        !controller->initialized ||
-        sourceChanged
-    ) {
-
+    if (!controller->initialized || sourceChanged) {
         controller->previous_error_mm = error;
-
         controller->filtered_derivative_mm_s = 0.0;
-
         controller->initialized = true;
     }
 
+    double rawDerivative = (error - controller->previous_error_mm) / dt_seconds;
+    double alpha = dt_seconds / (LINE_DERIVATIVE_FILTER_TAU_S + dt_seconds);
+    alpha = clamp_value(alpha, 0.0, 1.0);
+
+    if (sourceChanged) {
+        controller->filtered_derivative_mm_s = 0.0;
+    } else {
+        controller->filtered_derivative_mm_s =
+            alpha * rawDerivative +
+            (1.0 - alpha) * controller->filtered_derivative_mm_s;
+    }
 
     // ======================================
-    // ERROR DERIVATIVE
+    // PD + GEOMETRIC PREVIEW CONTROL
     // ======================================
 
-    double rawDerivative =
-        (
-            error -
-            controller->previous_error_mm
-        ) / dt_seconds;
-
-
-    // ======================================
-    // FILTER DERIVATIVE
-    // ======================================
-
-    double alpha =
-        clamp_value(
-            LINE_DERIVATIVE_FILTER_ALPHA,
+    // Speed-dependent KP: higher speed needs higher gain to keep the robot
+    // centered on the line. Below LINE_KP_SPEED_THRESHOLD_M_S use base KP;
+    // above it, interpolate toward LINE_KP_HIGH_SPEED.
+    double kp = LINE_KP;
+    if (controller->current_speed_m_s > LINE_KP_SPEED_THRESHOLD_M_S) {
+        double t = clamp_value(
+            (controller->current_speed_m_s - LINE_KP_SPEED_THRESHOLD_M_S) /
+            (MOTION_SPEED_RUN_CRUISE_M_S - LINE_KP_SPEED_THRESHOLD_M_S),
             0.0,
             1.0
         );
-
-
-    if (sourceChanged) {
-
-        controller->filtered_derivative_mm_s = 0.0;
-
-    } else {
-
-        controller->filtered_derivative_mm_s =
-            alpha * rawDerivative +
-            (1.0 - alpha) *
-            controller->filtered_derivative_mm_s;
+        kp = LINE_KP + t * (LINE_KP_HIGH_SPEED - LINE_KP);
     }
 
+    double proportional = kp * error;
+    double derivative = LINE_KD * controller->filtered_derivative_mm_s;
+    double previewCorrection = LINE_PREVIEW_GAIN * preview;
 
-    // ======================================
-    // PD + PREVIEW CONTROL
-    // ======================================
-
-    double proportional =
-        LINE_KP * error;
-
-    double derivative =
-        LINE_KD *
-        controller->filtered_derivative_mm_s;
-
-    double previewCorrection =
-        LINE_PREVIEW_GAIN * preview;
-
-
-    double angularVelocity =
-        proportional +
-        derivative +
-        previewCorrection;
-
-
-    // ======================================
-    // LIMIT ANGULAR VELOCITY
-    // ======================================
+    double angularVelocity = proportional + derivative + previewCorrection;
 
     angularVelocity = clamp_value(
         angularVelocity,
@@ -305,28 +259,12 @@ bool line_controller_update(
         LINE_MAX_ANGULAR_VELOCITY
     );
 
-
-    // ======================================
-    // UPDATE INTERNAL STATE
-    // ======================================
-
     controller->previous_error_mm = error;
-
     controller->previous_source_row = sourceRow;
 
-
-    // ======================================
-    // OUTPUT
-    // ======================================
-
-    command->derivative_mm_s =
-        controller->filtered_derivative_mm_s;
-
-    command->angular_velocity_rad_s =
-        angularVelocity;
-
+    command->derivative_mm_s = controller->filtered_derivative_mm_s;
+    command->angular_velocity_rad_s = angularVelocity;
     command->valid = true;
-
 
     return true;
 }

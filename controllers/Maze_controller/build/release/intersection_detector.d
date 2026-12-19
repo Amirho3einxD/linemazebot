@@ -1,0 +1,5 @@
+build/release/intersection_detector.o: intersection_detector.c \
+ intersection_detector.h line_estimator.h sensors.h robot_devices.h \
+ D:\Barnamz\Webots/include/controller/c/webots/robot.h \
+ D:\Barnamz\Webots/include/controller/c/webots/types.h \
+ D:\Barnamz\Webots/include/controller/c/webots/nodes.h config.h

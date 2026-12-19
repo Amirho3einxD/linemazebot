@@ -77,6 +77,11 @@ typedef struct {
     // -1 means no connection recorded
     int16_t edgeByDirection[4];
 
+    // Exact recorded physical outgoing heading (odom radians) for each exit slot
+    // Supports arbitrary non-90° Y-junctions, 45° diagonals, and curved corridors!
+    double exitHeading_rad[4];
+    bool hasExitHeading[4];
+
 } MazeNode;
 
 
@@ -159,6 +164,13 @@ bool maze_mapper_set_exit_state(
     uint16_t nodeId,
     MazeDirection direction,
     MazeExitState state
+);
+
+bool maze_mapper_set_exit_heading(
+    MazeMap *map,
+    uint16_t nodeId,
+    MazeDirection direction,
+    double heading_rad
 );
 
 

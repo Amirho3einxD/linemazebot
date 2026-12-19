@@ -1,10 +1,35 @@
-
 #include "route_executor.h"
+#include "navigation.h"
 
 #include <math.h>
 #include <string.h>
 #include <stddef.h>
 #include <stdio.h>
+
+
+static double wrap_angle_pi(double angle) {
+
+    while (angle > MAZE_PI)
+        angle -= 2.0 * MAZE_PI;
+
+    while (angle < -MAZE_PI)
+        angle += 2.0 * MAZE_PI;
+
+    return angle;
+}
+
+
+static double clamp_angle(double value, double lo, double hi) {
+
+    if (value < lo)
+        return lo;
+
+    if (value > hi)
+        return hi;
+
+    return value;
+}
+
 
 static const char *route_executor_state_name(RouteExecutionState state) {
     switch (state) {
@@ -18,6 +43,7 @@ static const char *route_executor_state_name(RouteExecutionState state) {
         default: return "INVALID";
     }
 }
+
 
 static const char *route_executor_action_name(MazeSolverAction action) {
     switch (action) {
@@ -40,25 +66,14 @@ static bool apply_stop(
     MotorWheelCommand *wheels
 ) {
 
-    if (
-        devices == NULL ||
-        wheels == NULL
-    ) {
+    if (devices == NULL || wheels == NULL)
         return false;
-    }
-
 
     wheels->left_wheel_rad_s = 0.0;
-
     wheels->right_wheel_rad_s = 0.0;
-
     wheels->saturated = false;
 
-
-    return motor_control_apply(
-        devices,
-        wheels
-    );
+    return motor_control_apply(devices, wheels);
 }
 
 
@@ -73,20 +88,14 @@ static void set_failed_state(
 ) {
 
     executor->state = ROUTE_STATE_FAILED;
-
-    apply_stop(
-        devices,
-        &output->wheels
-    );
-
+    apply_stop(devices, &output->wheels);
     output->failed = true;
-
     output->state = ROUTE_STATE_FAILED;
 }
 
 
 // ==========================================
-// INITIALIZE
+// INITIALIZE, CONFIGURE, MARK ARRIVED, RESET
 // ==========================================
 
 void route_executor_init(
@@ -96,34 +105,40 @@ void route_executor_init(
     if (executor == NULL)
         return;
 
-
-    memset(
-        executor,
-        0,
-        sizeof(*executor)
-    );
-
-
+    memset(executor, 0, sizeof(*executor));
     executor->state = ROUTE_STATE_IDLE;
-
-
-    motion_planner_init(
-        &executor->motionPlanner
-    );
-
-
-    turn_controller_init(
-        &executor->turnController
-    );
-
-
+    motion_planner_init(&executor->motionPlanner);
+    turn_controller_init(&executor->turnController);
     executor->initialized = true;
 }
 
 
-// ==========================================
-// RESET
-// ==========================================
+void route_executor_set_cruise_speed(
+    RouteExecutor *executor,
+    double cruiseSpeed_m_s
+) {
+
+    if (executor == NULL || !executor->initialized)
+        return;
+
+    motion_planner_set_cruise_speed(&executor->motionPlanner, cruiseSpeed_m_s);
+}
+
+
+bool route_executor_mark_arrived(
+    RouteExecutor *executor
+) {
+
+    if (executor == NULL || !executor->initialized)
+        return false;
+
+    if (executor->state != ROUTE_STATE_FOLLOWING_EDGE)
+        return false;
+
+    executor->state = ROUTE_STATE_ARRIVED;
+    return true;
+}
+
 
 void route_executor_reset(
     RouteExecutor *executor
@@ -135,18 +150,20 @@ void route_executor_reset(
     printf("ROUTE EXECUTOR RESET: reason=API_RESET state=%s\n",
            route_executor_state_name(executor->state));
 
-
     route_executor_init(executor);
 }
 
 
 // ==========================================
-// START A NEW MOVEMENT DECISION
+// INTERNAL START WITH HEADING & ARC RADIUS
 // ==========================================
 
-bool route_executor_start(
+static bool start_internal(
     RouteExecutor *executor,
-    const MazeSolverDecision *decision
+    const MazeSolverDecision *decision,
+    bool useHeadingCorrection,
+    double currentHeading_rad,
+    double turnRadius_mm
 ) {
 
     if (executor == NULL) {
@@ -167,81 +184,39 @@ bool route_executor_start(
         printf("ROUTE START REJECTED: reason=DECISION_INVALID state=%s action=%s\n",
                route_executor_state_name(executor->state),
                route_executor_action_name(decision->action));
-
         return false;
     }
-
-
-    // A new decision may start only when
-    // the previous movement has finished.
 
     if (
         executor->state != ROUTE_STATE_IDLE &&
-        executor->state != ROUTE_STATE_ARRIVED
+        executor->state != ROUTE_STATE_ARRIVED &&
+        executor->state != ROUTE_STATE_COMPLETE
     ) {
-
-        printf("ROUTE START REJECTED: reason=EXECUTOR_BUSY state=%s initialized=%d decision_valid=%d action=%s\n",
+        printf("ROUTE START REJECTED: reason=EXECUTOR_BUSY state=%s action=%s\n",
                route_executor_state_name(executor->state),
-               executor->initialized ? 1 : 0,
-               decision->valid ? 1 : 0,
                route_executor_action_name(decision->action));
-
         return false;
     }
 
-
     executor->activeDecision = *decision;
+    turn_controller_reset(&executor->turnController);
 
-
-    motion_planner_reset(
-        &executor->motionPlanner
-    );
-
-    turn_controller_reset(
-        &executor->turnController
-    );
-
-
-    // ======================================
-    // HANDLE TERMINAL DECISIONS
-    // ======================================
-
-    if (
-        decision->action ==
-        SOLVER_ACTION_FINISHED
-    ) {
-
-        executor->state =
-            ROUTE_STATE_COMPLETE;
-
+    if (decision->action == SOLVER_ACTION_FINISHED) {
+        motion_planner_reset(&executor->motionPlanner);
+        executor->state = ROUTE_STATE_COMPLETE;
         return true;
     }
 
-
-    if (
-        decision->action ==
-        SOLVER_ACTION_NEEDS_MAP_UPDATE
-    ) {
-
-        executor->state =
-            ROUTE_STATE_WAITING_FOR_MAP;
-
+    if (decision->action == SOLVER_ACTION_NEEDS_MAP_UPDATE) {
+        motion_planner_reset(&executor->motionPlanner);
+        executor->state = ROUTE_STATE_WAITING_FOR_MAP;
         return true;
     }
-
-
-    // ======================================
-    // VALIDATE MOVEMENT ACTION
-    // ======================================
 
     bool movementAction =
-        decision->action ==
-            SOLVER_ACTION_EXPLORE_NEW_EXIT ||
-        decision->action ==
-            SOLVER_ACTION_TRAVERSE_KNOWN_EDGE ||
-        decision->action ==
-            SOLVER_ACTION_BACKTRACK;
-
+        decision->action == SOLVER_ACTION_EXPLORE_NEW_EXIT ||
+        decision->action == SOLVER_ACTION_TRAVERSE_KNOWN_EDGE ||
+        decision->action == SOLVER_ACTION_BACKTRACK;
 
     if (!movementAction) {
         printf("ROUTE START REJECTED: reason=NOT_MOVEMENT_ACTION state=%s action=%s\n",
@@ -250,113 +225,174 @@ bool route_executor_start(
         return false;
     }
 
-
-    // ======================================
-    // STRAIGHT MOVEMENT
-    // ======================================
-
-    if (
-        decision->relative_direction ==
-        RELATIVE_STRAIGHT
-    ) {
-
-        executor->state =
-            ROUTE_STATE_FOLLOWING_EDGE;
-
+    // STRAIGHT through a junction: keep rolling continuously on the line!
+    if (decision->relative_direction == RELATIVE_STRAIGHT) {
+        executor->state = ROUTE_STATE_FOLLOWING_EDGE;
         return true;
     }
 
-
-    // ======================================
-    // SELECT TURN DIRECTION AND ANGLE
-    // ======================================
+    double entryLinearVel_m_s =
+        executor->motionPlanner.current_linear_velocity_m_s;
+    motion_planner_reset(&executor->motionPlanner);
 
     TurnDirection turnDirection;
-
     double targetAngle;
-
+    double appliedRadius = turnRadius_mm;
+    double targetCardinalRad =
+        navigation_cardinal_to_odom_rad(decision->absolute_direction);
 
     switch (decision->relative_direction) {
 
         case RELATIVE_LEFT:
-
-            turnDirection =
-                TURN_DIRECTION_LEFT;
-
-            targetAngle =
-                MAZE_PI / 2.0;
-
+            turnDirection = TURN_DIRECTION_LEFT;
+            targetAngle = MAZE_PI / 2.0;
+            if (useHeadingCorrection && isfinite(currentHeading_rad)) {
+                double delta = wrap_angle_pi(targetCardinalRad - currentHeading_rad);
+                if (delta <= 0.0)
+                    delta += 2.0 * MAZE_PI;
+                targetAngle = clamp_angle(
+                    delta,
+                    MAZE_PI / 2.0 - 0.35,
+                    MAZE_PI / 2.0 + 0.35
+                );
+            }
             break;
-
 
         case RELATIVE_RIGHT:
-
-            turnDirection =
-                TURN_DIRECTION_RIGHT;
-
-            targetAngle =
-                MAZE_PI / 2.0;
-
+            turnDirection = TURN_DIRECTION_RIGHT;
+            targetAngle = MAZE_PI / 2.0;
+            if (useHeadingCorrection && isfinite(currentHeading_rad)) {
+                double delta = wrap_angle_pi(currentHeading_rad - targetCardinalRad);
+                if (delta <= 0.0)
+                    delta += 2.0 * MAZE_PI;
+                targetAngle = clamp_angle(
+                    delta,
+                    MAZE_PI / 2.0 - 0.35,
+                    MAZE_PI / 2.0 + 0.35
+                );
+            }
             break;
-
 
         case RELATIVE_BACK:
-
-            // A 180-degree pivot can be performed
-            // in either direction.
-            // Left is selected consistently.
-
-            turnDirection =
-                TURN_DIRECTION_LEFT;
-
-            targetAngle =
-                MAZE_PI;
-
+            // 180-deg turnaround is ALWAYS in-place (R = 0) so the axle stays on the line
+            turnDirection = TURN_DIRECTION_LEFT;
+            appliedRadius = 0.0;
+            targetAngle = MAZE_PI;
+            if (useHeadingCorrection && isfinite(currentHeading_rad)) {
+                double delta = targetCardinalRad - currentHeading_rad;
+                while (delta < 0.0)
+                    delta += 2.0 * MAZE_PI;
+                while (delta >= 2.0 * MAZE_PI)
+                    delta -= 2.0 * MAZE_PI;
+                targetAngle = clamp_angle(
+                    delta,
+                    MAZE_PI - 0.35,
+                    MAZE_PI + 0.35
+                );
+            }
             break;
 
-
         default:
-
-            printf("ROUTE START REJECTED: reason=INVALID_RELATIVE_DIRECTION state=%s action=%s relative=%d\n",
-                   route_executor_state_name(executor->state),
-                   route_executor_action_name(decision->action),
+            printf("ROUTE START REJECTED: reason=INVALID_RELATIVE_DIRECTION relative=%d\n",
                    decision->relative_direction);
-
-            executor->state =
-                ROUTE_STATE_FAILED;
-
+            executor->state = ROUTE_STATE_FAILED;
             return false;
     }
 
-
-    // ======================================
-    // START TURN CONTROLLER
-    // ======================================
-
-    if (
-        !turn_controller_start(
+    if (!turn_controller_start_arc(
             &executor->turnController,
             turnDirection,
-            targetAngle
-        )
-    ) {
-
-        printf("ROUTE START REJECTED: reason=TURN_CONTROLLER_START_FAILED state=%s action=%s relative=%d\n",
-               route_executor_state_name(executor->state),
-               route_executor_action_name(decision->action),
+            targetAngle,
+            appliedRadius)) {
+        printf("ROUTE START REJECTED: reason=TURN_CONTROLLER_START_FAILED relative=%d\n",
                decision->relative_direction);
-
-        executor->state =
-            ROUTE_STATE_FAILED;
-
+        executor->state = ROUTE_STATE_FAILED;
         return false;
     }
 
+    turn_controller_set_entry_speed(&executor->turnController, entryLinearVel_m_s);
 
-    executor->state =
-        ROUTE_STATE_TURNING;
+    executor->state = ROUTE_STATE_TURNING;
+
+    return true;
+}
 
 
+bool route_executor_start(
+    RouteExecutor *executor,
+    const MazeSolverDecision *decision
+) {
+
+    return start_internal(executor, decision, false, 0.0, 0.0);
+}
+
+
+bool route_executor_start_with_heading(
+    RouteExecutor *executor,
+    const MazeSolverDecision *decision,
+    double currentHeading_rad
+) {
+
+    return start_internal(executor, decision, true, currentHeading_rad, 0.0);
+}
+
+
+bool route_executor_start_turn_arc(
+    RouteExecutor *executor,
+    const MazeSolverDecision *decision,
+    double currentHeading_rad,
+    double turnRadius_mm
+) {
+
+    return start_internal(executor, decision, true, currentHeading_rad, turnRadius_mm);
+}
+
+
+bool route_executor_start_exact_turn(
+    RouteExecutor *executor,
+    const MazeSolverDecision *decision,
+    TurnDirection turnDirection,
+    double targetAngle_rad
+) {
+
+    if (
+        executor == NULL ||
+        decision == NULL ||
+        !executor->initialized ||
+        !decision->valid ||
+        (turnDirection != TURN_DIRECTION_LEFT && turnDirection != TURN_DIRECTION_RIGHT) ||
+        !isfinite(targetAngle_rad) ||
+        targetAngle_rad <= 0.0
+    ) {
+        return false;
+    }
+
+    if (
+        executor->state != ROUTE_STATE_IDLE &&
+        executor->state != ROUTE_STATE_ARRIVED &&
+        executor->state != ROUTE_STATE_COMPLETE
+    ) {
+        return false;
+    }
+
+    executor->activeDecision = *decision;
+    turn_controller_reset(&executor->turnController);
+
+    double entryLinearVel_m_s =
+        executor->motionPlanner.current_linear_velocity_m_s;
+    motion_planner_reset(&executor->motionPlanner);
+
+    if (!turn_controller_start_arc(
+            &executor->turnController,
+            turnDirection,
+            targetAngle_rad,
+            0.0)) {
+        executor->state = ROUTE_STATE_FAILED;
+        return false;
+    }
+
+    turn_controller_set_entry_speed(&executor->turnController, entryLinearVel_m_s);
+    executor->state = ROUTE_STATE_TURNING;
     return true;
 }
 
@@ -383,311 +419,121 @@ bool route_executor_update(
         !isfinite(dt_seconds) ||
         dt_seconds <= 0.0
     ) {
-
         return false;
     }
 
-
-    memset(
-        output,
-        0,
-        sizeof(*output)
-    );
-
-
-    // ======================================
-    // STATE MACHINE
-    // ======================================
+    memset(output, 0, sizeof(*output));
 
     switch (executor->state) {
 
-
-        // ----------------------------------
-        // IDLE
-        // ----------------------------------
-
         case ROUTE_STATE_IDLE:
-
-            if (
-                !apply_stop(
-                    devices,
-                    &output->wheels
-                )
-            ) {
+            if (!apply_stop(devices, &output->wheels))
                 return false;
-            }
-
             break;
-
-
-        // ----------------------------------
-        // TURNING
-        // ----------------------------------
 
         case ROUTE_STATE_TURNING:
         {
-
             TurnOutput turnOutput = {0};
 
+            bool turnUpdateValid = turn_controller_update(
+                &executor->turnController,
+                devices,
+                lineEstimates,
+                lineCommand,
+                dt_seconds,
+                &turnOutput
+            );
 
-            bool turnUpdateValid =
-                turn_controller_update(
-                    &executor->turnController,
-                    devices,
-                    lineEstimates,
-                    lineCommand,
-                    dt_seconds,
-                    &turnOutput
-                );
-
-
-            if (
-                !turnUpdateValid ||
-                turnOutput.failed
-            ) {
-
-                set_failed_state(
-                    executor,
-                    output,
-                    devices
-                );
-
+            if (!turnUpdateValid || turnOutput.failed) {
+                set_failed_state(executor, output, devices);
                 break;
             }
 
+            output->wheels = turnOutput.wheels;
 
-            output->wheels =
-                turnOutput.wheels;
-
-
-            if (
-                !motor_control_apply(
-                    devices,
-                    &output->wheels
-                )
-            ) {
-
-                set_failed_state(
-                    executor,
-                    output,
-                    devices
-                );
-
+            if (!motor_control_apply(devices, &output->wheels)) {
+                set_failed_state(executor, output, devices);
                 break;
             }
-
-
-            // ----------------------------------
-            // TURN COMPLETED
-            // ----------------------------------
 
             if (turnOutput.completed) {
-
-                motion_planner_reset(
-                    &executor->motionPlanner
-                );
-
-                turn_controller_reset(
-                    &executor->turnController
-                );
-
-                executor->state =
-                    ROUTE_STATE_FOLLOWING_EDGE;
+                bool wasArc = (executor->turnController.turn_radius_mm > 1.0);
+                motion_planner_reset(&executor->motionPlanner);
+                if (wasArc) {
+                    // Hand off smoothly at gentle forward speed instead of halting to 0
+                    executor->motionPlanner.current_linear_velocity_m_s =
+                        MOTION_MIN_SPEED_M_S;
+                }
+                turn_controller_reset(&executor->turnController);
+                executor->state = ROUTE_STATE_FOLLOWING_EDGE;
             }
-
             break;
         }
-
-
-        // ----------------------------------
-        // FOLLOW CURRENT EDGE
-        // ----------------------------------
 
         case ROUTE_STATE_FOLLOWING_EDGE:
         {
-
-            // nextNodeConfirmed must be a one-cycle
-            // confirmation generated for the NEXT node.
-
             if (nextNodeConfirmed) {
-
-                if (
-                    !apply_stop(
-                        devices,
-                        &output->wheels
-                    )
-                ) {
-
-                    set_failed_state(
-                        executor,
-                        output,
-                        devices
-                    );
-
+                if (!apply_stop(devices, &output->wheels)) {
+                    set_failed_state(executor, output, devices);
                     break;
                 }
-
-
-                motion_planner_reset(
-                    &executor->motionPlanner
-                );
-
-
-                executor->state =
-                    ROUTE_STATE_ARRIVED;
-
-
+                motion_planner_reset(&executor->motionPlanner);
+                executor->state = ROUTE_STATE_ARRIVED;
                 output->edge_arrived = true;
-
                 break;
             }
 
-
-            // ----------------------------------
-            // UPDATE MOTION PLANNER
-            // ----------------------------------
-
             LineControlCommand noLine = {0};
-
             const LineControlCommand *activeLineCommand =
-                lineCommand != NULL
-                ? lineCommand
-                : &noLine;
-
+                lineCommand != NULL ? lineCommand : &noLine;
 
             MotionCommand motionCommand = {0};
 
-
-            if (
-                !motion_planner_update(
+            if (!motion_planner_update(
                     &executor->motionPlanner,
                     activeLineCommand,
                     dt_seconds,
-                    &motionCommand
-                )
-            ) {
-
-                set_failed_state(
-                    executor,
-                    output,
-                    devices
-                );
-
+                    &motionCommand)) {
+                set_failed_state(executor, output, devices);
                 break;
             }
 
-
-            // ----------------------------------
-            // UPDATE MOTORS
-            // ----------------------------------
-
-            if (
-                !motor_control_update(
-                    devices,
-                    &motionCommand,
-                    &output->wheels
-                )
-            ) {
-
-                set_failed_state(
-                    executor,
-                    output,
-                    devices
-                );
-
+            if (!motor_control_update(devices, &motionCommand, &output->wheels)) {
+                set_failed_state(executor, output, devices);
                 break;
             }
 
-
-            output->line_tracking =
-                motionCommand.line_tracking;
-            output->target_linear_velocity_m_s =
-                motionCommand.linear_velocity_m_s;
-            output->target_angular_velocity_rad_s =
-                motionCommand.angular_velocity_rad_s;
-
-
+            output->line_tracking = motionCommand.line_tracking;
+            output->target_linear_velocity_m_s = motionCommand.linear_velocity_m_s;
+            output->target_angular_velocity_rad_s = motionCommand.angular_velocity_rad_s;
             break;
         }
 
-
-        // ----------------------------------
-        // ARRIVED AT NEXT NODE
-        // ----------------------------------
-
         case ROUTE_STATE_ARRIVED:
-
-            apply_stop(
-                devices,
-                &output->wheels
-            );
-
+            apply_stop(devices, &output->wheels);
             break;
-
-
-        // ----------------------------------
-        // NEEDS MORE MAP INFORMATION
-        // ----------------------------------
 
         case ROUTE_STATE_WAITING_FOR_MAP:
-
-            apply_stop(
-                devices,
-                &output->wheels
-            );
-
+            apply_stop(devices, &output->wheels);
             output->waiting_for_map = true;
-
             break;
-
-
-        // ----------------------------------
-        // ROUTE COMPLETED
-        // ----------------------------------
 
         case ROUTE_STATE_COMPLETE:
-
-            apply_stop(
-                devices,
-                &output->wheels
-            );
-
+            apply_stop(devices, &output->wheels);
             output->route_complete = true;
-
             break;
-
-
-        // ----------------------------------
-        // FAILED
-        // ----------------------------------
 
         case ROUTE_STATE_FAILED:
-
-            apply_stop(
-                devices,
-                &output->wheels
-            );
-
+            apply_stop(devices, &output->wheels);
             output->failed = true;
-
             break;
 
-
         default:
-
-            set_failed_state(
-                executor,
-                output,
-                devices
-            );
-
+            set_failed_state(executor, output, devices);
             break;
     }
 
-
-    output->state =
-        executor->state;
-
+    output->state = executor->state;
 
     return executor->state != ROUTE_STATE_FAILED;
 }

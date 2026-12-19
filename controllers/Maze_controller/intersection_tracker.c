@@ -1,22 +1,8 @@
-
 #include "intersection_tracker.h"
+#include "config.h"
 
 #include <string.h>
 #include <limits.h>
-
-
-// ==========================================
-// CONFIRMATION PARAMETERS
-// ==========================================
-
-// Consecutive frames required to confirm a branch
-#define BRANCH_CONFIRM_FRAMES 5
-
-// Consecutive frames required to confirm line loss
-#define LINE_LOST_CONFIRM_FRAMES 10
-
-// Normal frames required to clear previous event
-#define EVENT_RESET_FRAMES 8
 
 
 // ==========================================
@@ -30,7 +16,24 @@ void intersection_tracker_init(
     if (tracker == NULL)
         return;
 
+    int savedConfirm = (tracker->branchConfirmFrames >= 1)
+        ? tracker->branchConfirmFrames
+        : BRANCH_CONFIRM_FRAMES;
     memset(tracker, 0, sizeof(*tracker));
+    tracker->branchConfirmFrames = savedConfirm;
+}
+
+
+void intersection_tracker_set_branch_confirm_frames(
+    IntersectionTracker *tracker,
+    int confirmFrames
+) {
+
+    if (tracker == NULL)
+        return;
+
+    tracker->branchConfirmFrames =
+        (confirmFrames >= 1) ? confirmFrames : BRANCH_CONFIRM_FRAMES;
 }
 
 
@@ -44,35 +47,20 @@ bool intersection_tracker_update(
     TrackedIntersectionEvent *event
 ) {
 
-    if (
-        tracker == NULL ||
-        observation == NULL ||
-        event == NULL
-    ) {
+    if (tracker == NULL || observation == NULL || event == NULL)
         return false;
-    }
-
 
     memset(event, 0, sizeof(*event));
-
     event->type = EVENT_NONE;
-
-
-    // ======================================
-    // INVALID OR INCOMPLETE DATA
-    // ======================================
 
     if (
         !observation->valid ||
         observation->pattern == PATTERN_INVALID ||
         observation->pattern == PATTERN_PARTIAL_DATA
     ) {
-
         event->type = EVENT_DATA_UNAVAILABLE;
-
         return false;
     }
-
 
     // ======================================
     // LINE LOST
@@ -87,30 +75,21 @@ bool intersection_tracker_update(
             tracker->lostFrames++;
 
         event->type = EVENT_LINE_LOST;
+        event->confirmationFrames = tracker->lostFrames;
 
-        event->confirmationFrames =
-            tracker->lostFrames;
-
-        if (
-            tracker->lostFrames >=
-            LINE_LOST_CONFIRM_FRAMES
-        ) {
+        if (tracker->lostFrames >= LINE_LOST_CONFIRM_FRAMES) {
 
             event->stable = true;
 
             if (!tracker->lostLatched) {
-
                 event->newlyDetected = true;
-
                 tracker->lostLatched = true;
-
                 tracker->totalLostEvents++;
             }
         }
 
         return true;
     }
-
 
     // ======================================
     // POSSIBLE BRANCH
@@ -125,30 +104,24 @@ bool intersection_tracker_update(
             tracker->branchFrames++;
 
         event->type = EVENT_BRANCH_CANDIDATE;
+        event->confirmationFrames = tracker->branchFrames;
 
-        event->confirmationFrames =
-            tracker->branchFrames;
-
-        if (
-            tracker->branchFrames >=
-            BRANCH_CONFIRM_FRAMES
-        ) {
+        int reqFrames = (tracker->branchConfirmFrames >= 1)
+            ? tracker->branchConfirmFrames
+            : BRANCH_CONFIRM_FRAMES;
+        if (tracker->branchFrames >= reqFrames) {
 
             event->stable = true;
 
             if (!tracker->branchLatched) {
-
                 event->newlyDetected = true;
-
                 tracker->branchLatched = true;
-
                 tracker->totalBranchEvents++;
             }
         }
 
         return true;
     }
-
 
     // ======================================
     // NORMAL LINE
@@ -161,26 +134,13 @@ bool intersection_tracker_update(
         tracker->normalFrames++;
 
     event->type = EVENT_NORMAL_LINE;
-
     event->stable = true;
+    event->confirmationFrames = tracker->normalFrames;
 
-    event->confirmationFrames =
-        tracker->normalFrames;
-
-
-    // ======================================
-    // RESET EVENT LATCHES
-    // ======================================
-
-    if (
-        tracker->normalFrames >=
-        EVENT_RESET_FRAMES
-    ) {
-
+    if (tracker->normalFrames >= EVENT_RESET_FRAMES) {
         tracker->branchLatched = false;
         tracker->lostLatched = false;
     }
-
 
     return true;
 }

@@ -1,56 +1,35 @@
-
 /*
  * MAZE ROBOT MAIN CONTROLLER
- * Webots R2027a
+ * Webots R2027a — 3x7 CNY70 IR Array + ICM-42688 (IM-621) 6-Axis IMU
  *
- * Modular controller architecture
- *
- * Integrated modules:
- * - Robot device management
- * - 21 infrared sensors
- * - Sensor calibration and normalization
- * - Three-row line estimation
- * - Intersection pattern detection
- * - Temporal event tracking
- * - Wheel encoder odometry
- * - PD line controller
- * - Adaptive motion planner
- * - Differential drive motor control
- * - Maze mapping initialization
- * - DFS navigation initialization
- *
- * Initial integration behavior:
- * - Follow the detected line
- * - Update robot odometry
- * - Monitor possible intersections
- * - Stop after confirmed branch or line loss
- *
- * Automatic maze traversal will be connected
- * after intersection geometry and turn execution
- * are implemented.
+ * High-speed strictly on-line maze solver (4 cm wheels):
+ * - 21 CNY70 infrared sensors (3 rows x 7 sensors, 10 mm pitch)
+ * - ICM-42688 6-axis gyro + accelerometer with startup bias calibration
+ * - High-speed 3-row fused PD + geometric heading-preview line follower
+ * - Strict on-line axle centering with smooth distance-profiled braking
+ * - Fast (~200 ms) closed-loop 90-deg / 180-deg in-place pivots ON the line
+ * - Zero-overshoot dead-end stop + 180-deg turnaround ON the line
+ * - Dual goal detection (solid finish pad + circular goal ring marker)
+ * - Cycle-safe DFS exploration -> High-speed Dijkstra Speed-Run with pre-braking
  */
 
 #include <stdio.h>
 #include <math.h>
 #include <stdbool.h>
+#include <string.h>
 
 #include <webots/robot.h>
 
 #include "config.h"
-
 #include "robot_devices.h"
 #include "sensors.h"
 #include "line_estimator.h"
-
 #include "intersection_detector.h"
 #include "intersection_tracker.h"
-
 #include "odometry.h"
 #include "line_controller.h"
-
 #include "motion_planner.h"
 #include "motor_control.h"
-
 #include "navigation.h"
 #include "junction_analyzer.h"
 #include "route_executor.h"
@@ -60,18 +39,183 @@
 // MAIN CONFIGURATION
 // ==========================================
 
-#define DEBUG_INTERVAL_STEPS 100
+#define DEBUG_INTERVAL_STEPS 250
 
-static double normalize_angle_rad(double angle) {
-    return atan2(sin(angle), cos(angle));
+
+// ==========================================
+// STATIC LARGE STATE (MCU STACK-SAFE)
+// ==========================================
+
+static Navigation g_navigation;
+
+
+// ==========================================
+// MATH HELPERS
+// ==========================================
+
+static double wrap_angle_pi(double angle) {
+
+    while (angle > MAZE_PI)
+        angle -= 2.0 * MAZE_PI;
+
+    while (angle < -MAZE_PI)
+        angle += 2.0 * MAZE_PI;
+
+    return angle;
 }
 
-static double clamp_value(double value, double minimum, double maximum) {
-    if (value < minimum)
-        return minimum;
-    if (value > maximum)
-        return maximum;
+
+static double clamp_double(double value, double lo, double hi) {
+
+    if (value < lo)
+        return lo;
+
+    if (value > hi)
+        return hi;
+
     return value;
+}
+
+
+static double nearest_cardinal_rad(double heading_rad) {
+
+    MazeDirection curCard = DIRECTION_EAST;
+    if (navigation_heading_from_odom(heading_rad, &curCard)) {
+        double cardRad = navigation_cardinal_to_odom_rad(curCard);
+        if (fabs(wrap_angle_pi(cardRad - heading_rad)) <= 0.20) {
+            return cardRad;
+        }
+    }
+    return heading_rad;
+}
+
+
+static LineControlCommand build_heading_hold_command(
+    double targetHeading_rad,
+    double currentHeading_rad,
+    double speedLimit_m_s
+) {
+
+    LineControlCommand cmd = {0};
+    double headingError = wrap_angle_pi(targetHeading_rad - currentHeading_rad);
+
+    cmd.valid = true;
+    cmd.lateral_error_mm = 0.0;
+    cmd.speed_limit_m_s = speedLimit_m_s;
+    cmd.angular_velocity_rad_s = clamp_double(
+        JUNCTION_HEADING_HOLD_KP * headingError,
+        -3.5,
+        3.5
+    );
+
+    return cmd;
+}
+
+
+// ==========================================
+// SPEED-RUN LOOKAHEAD PRE-BRAKING HELPER
+// ==========================================
+
+static bool speed_run_next_junction_is_straight(
+    const Navigation *nav,
+    double currentHeading_rad
+) {
+
+    if (
+        nav == NULL ||
+        nav->mode != NAV_MODE_SPEED_RUN ||
+        !nav->speed_route.valid
+    ) {
+        return false;
+    }
+
+    // route_step_index is the step currently being traversed.
+    // Look at the CURRENT step's relative_direction to determine if
+    // the upcoming junction decision is straight or a turn.
+    const PathStep *curStep =
+        &nav->speed_route.steps[nav->route_step_index];
+
+    // If this step ends at a turn or back, we must brake before it.
+    if (curStep->relative_direction == RELATIVE_BACK)
+        return false;
+
+    if (curStep->relative_direction == RELATIVE_LEFT ||
+        curStep->relative_direction == RELATIVE_RIGHT)
+        return false;
+
+    // Straight: check if the node's stored heading matches our current heading
+    const MazeNode *nextNode =
+        maze_mapper_get_node(&nav->map, curStep->to_node);
+    if (nextNode != NULL && nextNode->hasExitHeading[curStep->direction]) {
+        double delta = wrap_angle_pi(
+            nextNode->exitHeading_rad[curStep->direction] - currentHeading_rad
+        );
+        return fabs(delta) <= 0.35;
+    }
+
+    return curStep->relative_direction == RELATIVE_STRAIGHT;
+}
+
+
+static double compute_speed_run_speed_cap(
+    const Navigation *nav,
+    double traveledOnEdge_mm,
+    double currentHeading_rad
+) {
+
+    if (
+        nav == NULL ||
+        nav->mode != NAV_MODE_SPEED_RUN ||
+        !nav->speed_route.valid ||
+        nav->route_step_index >= nav->speed_route.step_count
+    ) {
+        return 0.0; // No extra cap
+    }
+
+    // Distance from current axle position to the next junction node.
+    double distToNextNode_mm =
+        nav->speed_route.steps[nav->route_step_index].distance_mm -
+        traveledOnEdge_mm;
+
+    // Check whether the upcoming junction decision is straight or a turn.
+    bool upcomingIsStraight = speed_run_next_junction_is_straight(nav, currentHeading_rad);
+
+    // Target speed at the junction: straight = 1.10 m/s (safe but fast),
+    // turn = 0.50 m/s (must slow to reliably detect and pivot).
+    double vTarget = upcomingIsStraight
+        ? MOTION_SPEED_RUN_STRAIGHT_M_S
+        : MOTION_SPEED_RUN_JUNCTION_APPROACH_M_S;
+
+    // Braking trigger point: must reach vTarget BEFORE arriving at the node.
+    // Add generous safety margin for odometry drift and motor response lag.
+    double brakeDist_mm =
+        SENSOR_FRONT_OFFSET_FROM_AXLE_MM +
+        JUNCTION_BRAKE_LEAD_MM +
+        SPEED_RUN_BRAKE_SAFETY_MM;
+
+    double distToTrigger_mm = distToNextNode_mm - brakeDist_mm;
+
+    // If we're already at or past the braking point, force junction approach speed.
+    if (distToTrigger_mm <= 0.0)
+        return MOTION_SPEED_RUN_JUNCTION_APPROACH_M_S;
+
+    // Physics: max speed we can carry now while still decelerating to vTarget
+    // by the time we reach the trigger point. v^2 = v_target^2 + 2 * decel * dist
+    double vAllowed = sqrt(
+        vTarget * vTarget +
+        2.0 * MOTION_MAX_DECEL_M_S2 * (distToTrigger_mm / 1000.0)
+    );
+
+    // Clamp between junction approach speed and straightaway max speed.
+    double vMax = upcomingIsStraight
+        ? MOTION_SPEED_RUN_STRAIGHT_M_S
+        : MOTION_SPEED_RUN_CRUISE_M_S;
+
+    return clamp_double(
+        vAllowed,
+        MOTION_SPEED_RUN_JUNCTION_APPROACH_M_S,
+        vMax
+    );
 }
 
 
@@ -86,11 +230,7 @@ static void emergency_stop(
     if (devices == NULL)
         return;
 
-    robot_devices_set_wheel_speeds(
-        devices,
-        0.0,
-        0.0
-    );
+    robot_devices_set_wheel_speeds(devices, 0.0, 0.0);
 }
 
 
@@ -100,17 +240,15 @@ static void emergency_stop(
 
 static void print_robot_status(
     unsigned long step,
-    const SensorFrame *frame,
     const LineEstimateSet *line,
     const LineControlCommand *lineCommand,
     const MotionCommand *motion,
     const MotorWheelCommand *wheels,
     const RobotPose *pose,
-    bool branchStop
+    bool stopped
 ) {
 
     if (
-        frame == NULL ||
         line == NULL ||
         lineCommand == NULL ||
         motion == NULL ||
@@ -120,86 +258,422 @@ static void print_robot_status(
         return;
     }
 
-
-    double middlePosition =
-        line->rows[ROW_MIDDLE].valid
-        ? line->rows[ROW_MIDDLE].position_mm
-        : 0.0;
-
-
     double frontPosition =
-        line->rows[ROW_FRONT].valid
-        ? line->rows[ROW_FRONT].position_mm
-        : 0.0;
-
-
+        line->rows[ROW_FRONT].valid ? line->rows[ROW_FRONT].position_mm : 0.0;
+    double middlePosition =
+        line->rows[ROW_MIDDLE].valid ? line->rows[ROW_MIDDLE].position_mm : 0.0;
     double rearPosition =
-        line->rows[ROW_REAR].valid
-        ? line->rows[ROW_REAR].position_mm
-        : 0.0;
-
+        line->rows[ROW_REAR].valid ? line->rows[ROW_REAR].position_mm : 0.0;
 
     printf(
-        "STEP=%lu | "
-        "F=%+.1f M=%+.1f R=%+.1f | "
-        "ERROR=%+.1f | "
-        "V=%.3f W=%+.3f | "
-        "L=%+.2f R=%+.2f | "
-        "X=%+.1f Y=%+.1f H=%+.2f | "
-        "STOP=%d\n",
-
+        "STEP=%lu | F=%+.1f M=%+.1f R=%+.1f | ERR=%+.1f | "
+        "V=%.3f W=%+.3f | L=%+.2f R=%+.2f | X=%+.1f Y=%+.1f H=%+.2f | "
+        "IMU=%d STOP=%d\n",
         step,
-
         frontPosition,
         middlePosition,
         rearPosition,
-
         lineCommand->lateral_error_mm,
-
         motion->linear_velocity_m_s,
         motion->angular_velocity_rad_s,
-
         wheels->left_wheel_rad_s,
         wheels->right_wheel_rad_s,
-
         pose->x_mm,
         pose->y_mm,
         pose->heading_rad,
-
-        branchStop ? 1 : 0
+        pose->using_imu_heading ? 1 : 0,
+        stopped ? 1 : 0
     );
-
-    (void)frame;
 }
 
-static void print_line_loss_diagnostics(
-    unsigned long step,
-    const SensorFrame *frame,
-    const LineEstimateSet *estimates,
-    const LineController *controller
+
+// ==========================================
+// UNIFIED CONFIRMED NODE HANDLER
+// ==========================================
+
+typedef struct {
+    double *previousNodeX_mm;
+    double *previousNodeY_mm;
+    double *previousNodeSignedDistance;
+    double *previousNodeUnsignedDistance;
+    bool *junctionLockoutActive;
+    double *junctionLockoutStartDistance;
+    int *junctionLockoutNormalFrames;
+    double *markerDepartureDistance;
+    bool *markerDepartureActive;
+    bool *missionComplete;
+    bool *holdForInspection;
+    IntersectionTracker *intersectionTracker;
+    LineController *lineController;
+} NodeHandlerContext;
+
+// ==========================================
+// DISPATCH DECISION USING EXACT PHYSICAL EXIT ANGLES (90° & NON-90°)
+// ==========================================
+
+static bool dispatch_physical_decision(
+    RouteExecutor *routeExecutor,
+    const MazeNode *node,
+    const MazeSolverDecision *decision,
+    double currentHeading_rad,
+    const JunctionAnalysis *junctionInfo,
+    bool *wentStraightOut
 ) {
-    printf("LINE LOSS: step=%lu controller_initialized=%d\n",
-           step, controller != NULL && controller->initialized ? 1 : 0);
-    for (int row = 0; row < SENSOR_ROW_COUNT; row++) {
-        uint8_t mask = 0;
-        printf("LINE LOSS ROW %d raw=", row);
-        for (int i = 0; i < SENSOR_COUNT; i++) {
-            printf("%.0f ", frame->raw[row][i]);
-            if (frame->valid[row][i] &&
-                frame->darkness[row][i] >= SENSOR_LINE_THRESHOLD)
-                mask |= (uint8_t)(1U << i);
+
+    if (wentStraightOut != NULL)
+        *wentStraightOut = false;
+
+    if (routeExecutor == NULL || decision == NULL)
+        return false;
+
+    // 1. If we already recorded the exact physical outgoing angle for this exit
+    //    (e.g., backtracking or Speed-Run through a non-90° Y-junction / 45° diagonal),
+    //    turn by the exact physical angle difference!
+    if (node != NULL && node->hasExitHeading[decision->absolute_direction]) {
+        double targetRad = node->exitHeading_rad[decision->absolute_direction];
+        double delta = wrap_angle_pi(targetRad - currentHeading_rad);
+
+        if (fabs(delta) <= 0.35) {
+            MazeSolverDecision straightDec = *decision;
+            straightDec.relative_direction = RELATIVE_STRAIGHT;
+            if (wentStraightOut != NULL)
+                *wentStraightOut = true;
+            return route_executor_start_with_heading(
+                routeExecutor,
+                &straightDec,
+                currentHeading_rad
+            );
         }
-        printf("dark=");
-        for (int i = 0; i < SENSOR_COUNT; i++)
-            printf("%.2f ", frame->darkness[row][i]);
-        printf("valid=");
-        for (int i = 0; i < SENSOR_COUNT; i++)
-            printf("%d", frame->valid[row][i] ? 1 : 0);
-        printf(" mask=%02X estimate_valid=%d position=%.1f clusters=%d\n",
-               (unsigned)mask,
-               estimates->rows[row].valid ? 1 : 0,
-               estimates->rows[row].position_mm,
-               estimates->rows[row].cluster_count);
+
+        TurnDirection td = (delta >= 0.0) ? TURN_DIRECTION_LEFT : TURN_DIRECTION_RIGHT;
+        double ang = fabs(delta);
+        if (ang > MAZE_PI - 0.15)
+            ang = MAZE_PI;
+        return route_executor_start_exact_turn(routeExecutor, decision, td, ang);
+    }
+
+    // 2. Unexplored exit where cardinal math suggested STRAIGHT, but sensors proved
+    //    there is NO straight line (non-90° Y-junction where the new arm is Left or Right!)
+    if (
+        decision->relative_direction == RELATIVE_STRAIGHT &&
+        junctionInfo != NULL &&
+        !junctionInfo->straight_evidence &&
+        (junctionInfo->left_evidence || junctionInfo->right_evidence)
+    ) {
+        TurnDirection chosenDir = TURN_DIRECTION_LEFT;
+        if (junctionInfo->left_evidence && !junctionInfo->right_evidence) {
+            chosenDir = TURN_DIRECTION_LEFT;
+        } else if (junctionInfo->right_evidence && !junctionInfo->left_evidence) {
+            chosenDir = TURN_DIRECTION_RIGHT;
+        } else if (node != NULL) {
+            // Both L and R exist: pick whichever side (+60° vs -60°) is FARTHER
+            // from any already-recorded known exit heading at this node!
+            double leftCand = wrap_angle_pi(currentHeading_rad + 1.05);
+            double rightCand = wrap_angle_pi(currentHeading_rad - 1.05);
+            double minLeftSep = MAZE_PI;
+            double minRightSep = MAZE_PI;
+            for (int d = 0; d < 4; d++) {
+                if (!node->hasExitHeading[d])
+                    continue;
+                double sl = fabs(wrap_angle_pi(leftCand - node->exitHeading_rad[d]));
+                double sr = fabs(wrap_angle_pi(rightCand - node->exitHeading_rad[d]));
+                if (sl < minLeftSep) minLeftSep = sl;
+                if (sr < minRightSep) minRightSep = sr;
+            }
+            chosenDir = (minLeftSep >= minRightSep)
+                ? TURN_DIRECTION_LEFT
+                : TURN_DIRECTION_RIGHT;
+        }
+        return route_executor_start_exact_turn(
+            routeExecutor,
+            decision,
+            chosenDir,
+            MAZE_PI / 2.0
+        );
+    }
+
+    // 3. Unexplored STRAIGHT while arriving on a non-90° diagonal (e.g., +45° into
+    //    an EAST 0° corridor): turn by the angle difference ONLY when no straight line
+    //    lies directly ahead and IMU confirms a true >= 29° diagonal offset!
+    if (decision->relative_direction == RELATIVE_STRAIGHT) {
+        double targetCardRad =
+            navigation_cardinal_to_odom_rad(decision->absolute_direction);
+        double cardDelta = wrap_angle_pi(targetCardRad - currentHeading_rad);
+        bool straightConfirmedAhead =
+            (junctionInfo != NULL && junctionInfo->straight_evidence);
+        if (!straightConfirmedAhead && fabs(cardDelta) > 0.50) {
+            TurnDirection td =
+                (cardDelta >= 0.0) ? TURN_DIRECTION_LEFT : TURN_DIRECTION_RIGHT;
+            return route_executor_start_exact_turn(
+                routeExecutor,
+                decision,
+                td,
+                fabs(cardDelta)
+            );
+        }
+        if (wentStraightOut != NULL) {
+            *wentStraightOut = true;
+        }
+    }
+
+    // 4. Standard 90°/180° dispatch (with closed-loop capture for 30°-160° corners!)
+    return route_executor_start_with_heading(
+        routeExecutor,
+        decision,
+        currentHeading_rad
+    );
+}
+
+
+static void handle_confirmed_node(
+    Navigation *navigation,
+    RouteExecutor *routeExecutor,
+    const RobotDevices *devices,
+    Odometry *odometry,
+    const NavigationObservation *obs,
+    double projectionAhead_mm,
+    const JunctionAnalysis *junctionInfo,
+    NodeHandlerContext *ctx
+) {
+
+    if (!route_executor_mark_arrived(routeExecutor)) {
+        printf("ERROR: EDGE ARRIVAL HANDOFF FAILED (state=%d)\n", routeExecutor->state);
+        *ctx->holdForInspection = true;
+        emergency_stop(devices);
+        return;
+    }
+
+    printf("NEXT NODE CONFIRMED at (%.1f, %.1f) heading=%d dist=%.1f mm\n",
+           obs->x_mm, obs->y_mm, obs->heading, obs->distance_from_previous_mm);
+
+    NavigationOutput navOut = {0};
+    if (!navigation_update(navigation, obs, &navOut) || !navOut.valid) {
+        printf("ERROR: NAVIGATION UPDATE FAILED (status=%d)\n", navOut.status);
+        *ctx->holdForInspection = true;
+        emergency_stop(devices);
+        return;
+    }
+
+    // Record exact physical outgoing heading for the branch we just arrived from
+    MazeDirection arrivalBackDir =
+        (MazeDirection)(((int)navigation->current_heading + 2) % 4);
+    maze_mapper_set_exit_heading(
+        &navigation->map,
+        navOut.current_node,
+        arrivalBackDir,
+        wrap_angle_pi(odometry->pose.heading_rad + MAZE_PI)
+    );
+
+    // Re-anchor wheel axle odometry on revisited nodes to zero out drift
+    const MazeNode *canonicalNode =
+        maze_mapper_get_node(&navigation->map, navOut.current_node);
+
+    if (!navOut.new_node_created && canonicalNode != NULL) {
+        double trueRad = odometry->pose.heading_rad;
+        double correctedAxleX =
+            canonicalNode->x_mm - projectionAhead_mm * cos(trueRad);
+        double correctedAxleY =
+            canonicalNode->y_mm - projectionAhead_mm * sin(trueRad);
+        odometry_correct_position(odometry, correctedAxleX, correctedAxleY);
+    }
+
+    if (canonicalNode != NULL) {
+        *ctx->previousNodeX_mm = canonicalNode->x_mm;
+        *ctx->previousNodeY_mm = canonicalNode->y_mm;
+    } else {
+        *ctx->previousNodeX_mm = obs->x_mm;
+        *ctx->previousNodeY_mm = obs->y_mm;
+    }
+
+    *ctx->previousNodeSignedDistance = odometry->pose.signed_distance_mm;
+    *ctx->previousNodeUnsignedDistance = odometry->pose.distance_mm;
+
+    printf("NODE REGISTERED: id=%u new=%d mode=%d status=%d goal_noted=%d\n",
+           navOut.current_node,
+           navOut.new_node_created ? 1 : 0,
+           navigation->mode,
+           navOut.status,
+           navOut.goal_noted ? 1 : 0);
+
+    if (navOut.goal_noted) {
+        printf("*** GOAL DISCOVERED AT NODE %u (%.1f, %.1f) ***\n",
+               navigation->goal_node, obs->x_mm, obs->y_mm);
+    }
+
+    switch (navOut.status) {
+
+        case NAV_STATUS_DECISION_READY:
+        {
+            printf("SOLVER ACTION: action=%d abs=%d rel=%d target=%u\n",
+                   navOut.decision.action,
+                   navOut.decision.absolute_direction,
+                   navOut.decision.relative_direction,
+                   navOut.decision.target_node);
+
+            // Strictly ON-LINE in-place pivots (R = 0.0) using exact physical angles!
+            bool wentStraight = false;
+            if (!dispatch_physical_decision(
+                    routeExecutor,
+                    canonicalNode,
+                    &navOut.decision,
+                    odometry->pose.heading_rad,
+                    junctionInfo,
+                    &wentStraight)) {
+                printf("ERROR: ROUTE EXECUTOR START FAILED\n");
+                *ctx->holdForInspection = true;
+                emergency_stop(devices);
+                return;
+            }
+
+            if (wentStraight) {
+                maze_mapper_set_exit_heading(
+                    &navigation->map,
+                    navOut.current_node,
+                    navOut.decision.absolute_direction,
+                    odometry->pose.heading_rad
+                );
+                intersection_tracker_init(ctx->intersectionTracker);
+                *ctx->junctionLockoutActive = true;
+                *ctx->junctionLockoutStartDistance = odometry->pose.distance_mm;
+                *ctx->junctionLockoutNormalFrames = 0;
+                printf("JUNCTION DEPARTURE: STRAIGHT (continuous on-line)\n");
+            }
+            break;
+        }
+
+        case NAV_STATUS_COMPLETE:
+            if (navigation->mode != NAV_MODE_SPEED_RUN && navigation->goal_found) {
+                printf("\n============================================\n");
+                printf(" EXPLORATION COMPLETE! NODES=%u EDGES=%u\n",
+                       navigation->map.nodeCount, navigation->map.edgeCount);
+                printf(" PLANNING OPTIMAL SPEED-RUN TO GOAL NODE %u\n",
+                       navigation->goal_node);
+                printf("============================================\n");
+
+                if (navigation_plan_speed_run(
+                        navigation,
+                        navigation->goal_node,
+                        PATH_COST_FASTEST_TIME)) {
+
+                    const PathPlan *plan = navigation_get_route(navigation);
+                    if (plan != NULL) {
+                        printf("SPEED-RUN PLAN: steps=%u dist=%.1f mm est_time=%.2f s\n",
+                               plan->step_count,
+                               plan->total_distance_mm,
+                               plan->estimated_time_s);
+                    }
+
+                    NavigationOutput speedOut = {0};
+                    if (navigation_get_next_speed_run_decision(navigation, &speedOut) &&
+                        speedOut.valid &&
+                        speedOut.status == NAV_STATUS_DECISION_READY) {
+
+                        route_executor_set_cruise_speed(
+                            routeExecutor,
+                            MOTION_SPEED_RUN_CRUISE_M_S
+                        );
+
+                        bool speedStraight = false;
+                        if (dispatch_physical_decision(
+                                routeExecutor,
+                                canonicalNode,
+                                &speedOut.decision,
+                                odometry->pose.heading_rad,
+                                junctionInfo,
+                                &speedStraight)) {
+                            intersection_tracker_init(ctx->intersectionTracker);
+                            line_controller_reset(ctx->lineController);
+                            *ctx->markerDepartureDistance = odometry->pose.distance_mm;
+                            *ctx->markerDepartureActive = true;
+                            printf("SPEED-RUN STARTED (cruise=%.2f m/s)\n",
+                                   MOTION_SPEED_RUN_CRUISE_M_S);
+                            return;
+                        }
+                    }
+                }
+                printf("WARNING: Speed-run launch failed; stopping after exploration.\n");
+            }
+
+            route_executor_start(routeExecutor, &navOut.decision);
+            emergency_stop(devices);
+            *ctx->missionComplete = true;
+            printf("\n============================================\n");
+            printf(" MAZE EXPLORATION COMPLETE — STOPPED\n");
+            printf("============================================\n");
+            break;
+
+        case NAV_STATUS_GOAL_REACHED:
+            if (navigation->mode != NAV_MODE_SPEED_RUN && navigation->goal_found) {
+                printf("\n============================================\n");
+                printf(" GOAL FOUND AT NODE %u! (explored %u nodes, %u edges)\n",
+                       navigation->goal_node,
+                       navigation->map.nodeCount,
+                       navigation->map.edgeCount);
+                printf(" PLANNING DIRECT ERROR-FREE RETURN TO START (node=%u)\n",
+                       navigation->root_node);
+                printf("============================================\n");
+
+                if (navigation_plan_speed_run(
+                        navigation,
+                        navigation->root_node,
+                        PATH_COST_FASTEST_TIME)) {
+
+                    const PathPlan *plan = navigation_get_route(navigation);
+                    if (plan != NULL) {
+                        printf("DIRECT RETURN PLAN: steps=%u dist=%.1f mm est_time=%.2f s\n",
+                               plan->step_count,
+                               plan->total_distance_mm,
+                               plan->estimated_time_s);
+                    }
+
+                    NavigationOutput returnOut = {0};
+                    if (navigation_get_next_speed_run_decision(navigation, &returnOut) &&
+                        returnOut.valid &&
+                        returnOut.status == NAV_STATUS_DECISION_READY) {
+
+                        route_executor_set_cruise_speed(
+                            routeExecutor,
+                            MOTION_SPEED_RUN_CRUISE_M_S
+                        );
+
+                        bool returnStraight = false;
+                        if (dispatch_physical_decision(
+                                routeExecutor,
+                                canonicalNode,
+                                &returnOut.decision,
+                                odometry->pose.heading_rad,
+                                junctionInfo,
+                                &returnStraight)) {
+                            intersection_tracker_init(ctx->intersectionTracker);
+                            line_controller_reset(ctx->lineController);
+                            *ctx->markerDepartureDistance = odometry->pose.distance_mm;
+                            *ctx->markerDepartureActive = true;
+                            printf("DIRECT RETURN STARTED (Goal -> Start, cruise=%.2f m/s)\n",
+                                   MOTION_SPEED_RUN_CRUISE_M_S);
+                            return;
+                        }
+                    }
+                }
+                printf("WARNING: Direct return launch failed; stopping at Goal.\n");
+            }
+
+            route_executor_start(routeExecutor, &navOut.decision);
+            emergency_stop(devices);
+            *ctx->missionComplete = true;
+            printf("\n============================================\n");
+            printf(" RETURNED TO START WITHOUT ERROR! MISSION COMPLETE (node=%u)\n",
+                   navOut.current_node);
+            printf("============================================\n");
+            break;
+
+        case NAV_STATUS_MAP_INCOMPLETE:
+        case NAV_STATUS_ERROR:
+        default:
+            printf("ERROR: NAVIGATION HALTED (status=%d)\n", navOut.status);
+            route_executor_reset(routeExecutor);
+            emergency_stop(devices);
+            *ctx->holdForInspection = true;
+            break;
     }
 }
 
@@ -210,399 +684,251 @@ static void print_line_loss_diagnostics(
 
 int main(void) {
 
-    // ======================================
-    // WEBOTS INITIALIZATION
-    // ======================================
-
     wb_robot_init();
-
+    setvbuf(stdout, NULL, _IONBF, 0);
 
     printf("\n");
     printf("============================================\n");
-    printf("       MODULAR MAZE ROBOT CONTROLLER        \n");
+    printf("   HIGH-SPEED ON-LINE MAZE CONTROLLER       \n");
+    printf("  4cm Wheels | 3x7 CNY70 | ICM-42688 IMU    \n");
     printf("============================================\n");
 
-
-    // ======================================
-    // CHECK SIMULATION TIMESTEP
-    // ======================================
-
-    double basicTimeStep =
-        wb_robot_get_basic_time_step();
-
-
-    if (
-        fabs(
-            basicTimeStep -
-            (double)TIME_STEP_MS
-        ) > 0.001
-    ) {
-
+    double basicTimeStep = wb_robot_get_basic_time_step();
+    if (fabs(basicTimeStep - (double)TIME_STEP_MS) > 0.001) {
         fprintf(
             stderr,
-            "ERROR: Controller timestep mismatch.\n"
-            "Controller: %d ms\n"
-            "World: %.3f ms\n",
+            "ERROR: Controller timestep mismatch. Controller=%d ms, World=%.3f ms\n",
             TIME_STEP_MS,
             basicTimeStep
         );
-
         wb_robot_cleanup();
-
         return 1;
     }
 
+    const double dt_seconds = (double)TIME_STEP_MS / 1000.0;
+    printf("Simulation timestep: %.1f ms\n", basicTimeStep);
 
-    const double dt_seconds =
-        (double)TIME_STEP_MS / 1000.0;
-
-
-    printf(
-        "Simulation timestep: %.1f ms\n",
-        basicTimeStep
-    );
-
-
-    // ======================================
-    // INITIALIZE ROBOT DEVICES
-    // ======================================
+    // --------------------------------------
+    // Initialize hardware devices
+    // --------------------------------------
 
     RobotDevices devices = {0};
-
-
     if (!robot_devices_init(&devices)) {
-
-        fprintf(
-            stderr,
-            "ERROR: Robot device initialization failed.\n"
-        );
-
+        fprintf(stderr, "ERROR: Robot device initialization failed.\n");
         wb_robot_cleanup();
-
         return 1;
     }
-    // ==========================================
-// INITIAL SENSOR SYNCHRONIZATION
-// ==========================================
 
-printf("\nSynchronizing sensors and encoders...\n");
-fflush(stdout);
+    printf("\nSynchronizing sensors, encoders and ICM-42688 IMU...\n");
 
-if (wb_robot_step(TIME_STEP_MS) == -1) {
+    if (wb_robot_step(TIME_STEP_MS) == -1) {
+        fprintf(stderr, "ERROR: Initial Webots synchronization failed.\n");
+        wb_robot_cleanup();
+        return 1;
+    }
 
-    fprintf(
-        stderr,
-        "ERROR: Initial Webots synchronization failed.\n"
-    );
+    if (!robot_devices_calibrate_imu(&devices, IMU_CALIBRATION_SAMPLES)) {
+        fprintf(stderr, "ERROR: IMU calibration interrupted.\n");
+        wb_robot_cleanup();
+        return 1;
+    }
 
-    wb_robot_cleanup();
-
-    return 1;
-}
-
-printf("Initial sensor synchronization: OK\n");
-fflush(stdout);
-
-    // ======================================
-    // INITIALIZE SENSOR PROCESSING
-    // ======================================
+    // --------------------------------------
+    // Initialize processing and control modules
+    // --------------------------------------
 
     SensorCalibration calibration = {0};
-
     SensorFrame sensorFrame = {0};
-
     sensors_calibration_init(&calibration);
 
-
-    // ======================================
-    // INITIALIZE LINE ESTIMATION
-    // ======================================
-
     LineEstimateSet lineEstimates = {0};
-
-
-    // ======================================
-    // INITIALIZE INTERSECTION SYSTEM
-    // ======================================
-
     IntersectionObservation intersectionObservation = {0};
-
     IntersectionTracker intersectionTracker = {0};
-
     TrackedIntersectionEvent trackedEvent = {0};
-
-    intersection_tracker_init(
-        &intersectionTracker
-    );
+    intersection_tracker_init(&intersectionTracker);
 
     JunctionAnalyzer junctionAnalyzer = {0};
     JunctionAnalysis junctionAnalysis = {0};
     junction_analyzer_init(&junctionAnalyzer);
 
-
-    // ======================================
-    // INITIALIZE ODOMETRY
-    // ======================================
-
+    // Physical wheel axle starts at robot origin (0, 0) in world coordinates;
+    // odometry and navigation share the same start reference so goal-distance
+    // checks and node positions are consistent from the very first step.
     Odometry odometry = {0};
-
-
-    if (
-        !odometry_init(
+    if (!odometry_init(
             &odometry,
             &devices,
             INITIAL_POSE_X_MM,
             INITIAL_POSE_Y_MM,
-            INITIAL_HEADING_RAD
-        )
-    ) {
-
-        fprintf(
-            stderr,
-            "ERROR: Odometry initialization failed.\n"
-        );
-
+            INITIAL_HEADING_RAD)) {
+        fprintf(stderr, "ERROR: Odometry initialization failed.\n");
         emergency_stop(&devices);
-
         wb_robot_cleanup();
-
         return 1;
     }
 
-
-    // ======================================
-    // INITIALIZE LINE CONTROLLER
-    // ======================================
-
     LineController lineController = {0};
-
-    line_controller_init(
-        &lineController
-    );
-
-
-    // ======================================
-    // INITIALIZE MOTION PLANNER
-    // ======================================
+    line_controller_init(&lineController);
 
     RouteExecutor routeExecutor = {0};
     route_executor_init(&routeExecutor);
 
-
-    // ======================================
-    // INITIALIZE MAZE NAVIGATION
-    // ======================================
-
-    Navigation navigation = {0};
-
-
-    if (
-        !navigation_init(
-            &navigation,
+    if (!navigation_init(
+            &g_navigation,
             NAV_MODE_DFS_EXPLORATION,
             INITIAL_POSE_X_MM,
             INITIAL_POSE_Y_MM,
-            DIRECTION_EAST
-        )
-    ) {
-
-        fprintf(
-            stderr,
-            "ERROR: Navigation initialization failed.\n"
-        );
-
+            DIRECTION_EAST)) {
+        fprintf(stderr, "ERROR: Navigation initialization failed.\n");
         emergency_stop(&devices);
-
         wb_robot_cleanup();
-
         return 1;
     }
 
-
-    printf(
-        "Navigation initialized. Root node: %u\n",
-        navigation.root_node
+    maze_mapper_set_exit_heading(
+        &g_navigation.map,
+        g_navigation.root_node,
+        DIRECTION_EAST,
+        INITIAL_HEADING_RAD
     );
 
+    printf("Navigation initialized. Real Start root node: %u\n",
+           g_navigation.root_node);
 
-    // ======================================
-    // INITIALIZE OUTPUT STRUCTURES
-    // ======================================
+    // --------------------------------------
+    // Runtime state variables
+    // --------------------------------------
 
     LineControlCommand lineCommand = {0};
     LineControlCommand lastValidLineCommand = {0};
-
     MotionCommand motionCommand = {0};
-
     MotorWheelCommand wheelCommand = {0};
 
-
-    // ======================================
-    // EVENT SAFETY STATE
-    // ======================================
-
     bool holdForInspection = false;
+    bool missionComplete = false;
     bool scanningJunction = false;
-    bool junctionCandidateActive = false;
-    bool scanRightFrontCluster = false;
-    double junctionCandidateStartDistance = 0.0;
-    double junctionScanHeading_rad = INITIAL_HEADING_RAD;
-    double previousNodeDistance = 0.0;
+
+    double previousNodeX_mm = INITIAL_POSE_X_MM;
+    double previousNodeY_mm = INITIAL_POSE_Y_MM;
+    double previousNodeSignedDistance = 0.0;
+    double previousNodeUnsignedDistance = 0.0;
+
     RouteExecutionState lastRouteState = routeExecutor.state;
     TurnState lastTurnState = routeExecutor.turnController.state;
-    bool straightDepartureActive = false;
-    double straightDepartureStartDistance = 0.0;
     bool routeFailureLogged = false;
-    bool lineLossLatched = false;
+
     bool lineRecoveryActive = false;
     double lineRecoveryStartDistance = 0.0;
     double lineRecoveryElapsedSeconds = 0.0;
     int lineRecoveryValidFrames = 0;
     double lineRecoveryInitialDirection = 1.0;
-    int lineRecoveryCooldownFrames = 0;
-    unsigned long lastScanLogStep = 0;
+
+    // Aggressive line search: move forward while sweeping to re-acquire
+    // the line after losing it during speed-run return.
+    bool lineSearchActive = false;
+    double lineSearchStartDistance = 0.0;
+    double lineSearchElapsedSeconds = 0.0;
+    double lineSearchDirection = 1.0;
+
     bool junctionLockoutActive = false;
     double junctionLockoutStartDistance = 0.0;
     int junctionLockoutNormalFrames = 0;
+    double markerDepartureDistance = 0.0;
+    bool markerDepartureActive = true;
 
-    /* The robot must travel from its staging pose to the first real
-       junction.  This is a physical approach, not a fabricated node event. */
-    MazeSolverDecision initialApproach = {0};
-    if (maze_solver_build_direction_decision(
-            &initialApproach, SOLVER_ACTION_EXPLORE_NEW_EXIT,
-            DIRECTION_EAST, DIRECTION_EAST, -1, false, UINT16_MAX)) {
-        route_executor_start(&routeExecutor, &initialApproach);
-    }
+    // Live red-ring halo detector (uses adaptive calibration.liveWhiteRef)
+    int ringHaloFrames = 0;
+    double lastRingHaloDist_mm = -10000.0;
 
+    // Straight line-gap bridging vs real dead-end probe state
+    bool probingGap = false;
+    double gapProbeStartDist = 0.0;
+    double gapProbeHeading = 0.0;
+    int gapReacquireFrames = 0;
+
+    // Live line-width estimator (adapts confirm frames & speed for 5-10mm thin lines)
+    double smoothedLineWidthSensors = 2.6;
+
+    int straightCorridorFrames = 0;
     unsigned long stepCounter = 0;
 
+    NodeHandlerContext nodeCtx = {
+        .previousNodeX_mm = &previousNodeX_mm,
+        .previousNodeY_mm = &previousNodeY_mm,
+        .previousNodeSignedDistance = &previousNodeSignedDistance,
+        .previousNodeUnsignedDistance = &previousNodeUnsignedDistance,
+        .junctionLockoutActive = &junctionLockoutActive,
+        .junctionLockoutStartDistance = &junctionLockoutStartDistance,
+        .junctionLockoutNormalFrames = &junctionLockoutNormalFrames,
+        .markerDepartureDistance = &markerDepartureDistance,
+        .markerDepartureActive = &markerDepartureActive,
+        .missionComplete = &missionComplete,
+        .holdForInspection = &holdForInspection,
+        .intersectionTracker = &intersectionTracker,
+        .lineController = &lineController
+    };
 
-    printf("\n");
+    MazeSolverDecision initialDeparture = {0};
+    if (maze_solver_build_direction_decision(
+            &initialDeparture,
+            SOLVER_ACTION_EXPLORE_NEW_EXIT,
+            DIRECTION_EAST,
+            DIRECTION_EAST,
+            -1,
+            false,
+            UINT16_MAX)) {
+        route_executor_start(&routeExecutor, &initialDeparture);
+    }
+
+    printf("\n============================================\n");
+    printf(" ALL INITIALIZATION COMPLETED — RUNNING\n");
+    printf(" Explore: %.2f m/s | Speed-Run: %.2f m/s | Wheel D: %.1f cm\n",
+           MOTION_CRUISE_SPEED_M_S,
+           MOTION_SPEED_RUN_CRUISE_M_S,
+           WHEEL_RADIUS_M * 200.0);
     printf("============================================\n");
-    printf(" ALL INITIALIZATION COMPLETED              \n");
-    printf(" LINE FOLLOWING MODE ACTIVE                 \n");
-    printf("============================================\n");
-
-    printf(
-        "Cruise speed: %.3f m/s\n",
-        MOTION_CRUISE_SPEED_M_S
-    );
-
-    printf(
-        "Maximum wheel speed: %.2f rad/s\n",
-        MAX_WHEEL_ANGULAR_SPEED
-    );
-
 
     // ======================================
     // MAIN CONTROL LOOP
     // ======================================
 
-    while (
-        wb_robot_step(TIME_STEP_MS) != -1
-    ) {
+    while (wb_robot_step(TIME_STEP_MS) != -1) {
 
         stepCounter++;
 
+        // 1. Update odometry (encoders + ICM-42688 gyro)
+        if (!odometry_update(&odometry, &devices, dt_seconds)) {
+            fprintf(stderr, "WARNING: Odometry update failed.\n");
+        }
 
-        // ==================================
-        // 1. READ ALL SENSOR VALUES
-        // ==================================
+        // 2. Read 21 CNY70 IR sensors
+        (void)sensors_read_frame(&devices, &calibration, &sensorFrame);
 
-        bool allSensorsValid =
-            sensors_read_frame(
-                &devices,
-                &calibration,
-                &sensorFrame
-            );
+        // 3. Estimate line position for all three rows
+        bool lineAvailable = line_estimator_process(&sensorFrame, &lineEstimates);
 
-
-        // A partial frame can still be useful
-        // for estimating the available line data.
-
-        (void)allSensorsValid;
-
-
-        // ==================================
-        // 2. ESTIMATE LINE POSITION
-        // ==================================
-
-        bool lineAvailable =
-            line_estimator_process(
-                &sensorFrame,
-                &lineEstimates
-            );
-
-
-        // ==================================
-        // 3. DETECT SENSOR PATTERN
-        // ==================================
-
-        bool observationAvailable =
-            intersection_detector_process(
-                &sensorFrame,
-                &lineEstimates,
-                &intersectionObservation
-            );
-
-// ==========================================
-// INITIAL SENSOR DIAGNOSTICS
-// ==========================================
-
-if (stepCounter <= 5 && observationAvailable) {
-
-    printf(
-        "\nDIAGNOSTIC STEP=%lu\n"
-        "LINE AVAILABLE=%d | "
-        "PATTERN=%d | "
-        "BRANCH=%d | "
-        "WIDE=%d | "
-        "MULTI=%d | "
-        "ACTIVE=%d\n",
-
-        stepCounter,
-        lineAvailable,
-        intersectionObservation.pattern,
-        intersectionObservation.possibleIntersection,
-        intersectionObservation.widePattern,
-        intersectionObservation.multipleClusters,
-        intersectionObservation.totalActiveSensors
-    );
-
-    for (int row = 0; row < SENSOR_ROW_COUNT; row++) {
-
-        printf(
-            "ROW %d | MASK=%02X | ACTIVE=%d | "
-            "LINE VALID=%d | CLUSTERS=%d\n",
-            row,
-            (unsigned)intersectionObservation.activeMask[row],
-            intersectionObservation.activeCount[row],
-            lineEstimates.rows[row].valid,
-            lineEstimates.rows[row].cluster_count
+        // 4. Detect intersection / line-loss pattern
+        bool observationAvailable = intersection_detector_process(
+            &sensorFrame,
+            &lineEstimates,
+            &intersectionObservation
         );
 
-        printf("RAW: ");
-
-        for (int i = 0; i < SENSOR_COUNT; i++) {
-            printf("%.0f ", sensorFrame.raw[row][i]);
+        if (missionComplete || holdForInspection) {
+            emergency_stop(&devices);
+            if (stepCounter % DEBUG_INTERVAL_STEPS == 0) {
+                print_robot_status(
+                    stepCounter,
+                    &lineEstimates,
+                    &lineCommand,
+                    &motionCommand,
+                    &wheelCommand,
+                    &odometry.pose,
+                    true
+                );
+            }
+            continue;
         }
-
-        printf("\nDARK: ");
-
-        for (int i = 0; i < SENSOR_COUNT; i++) {
-            printf("%.2f ", sensorFrame.darkness[row][i]);
-        }
-
-        printf("\n");
-    }
-
-    fflush(stdout);
-}            
-
-
-        // ==================================
-        // 4. TRACK CONFIRMED EVENTS
-        // ==================================
 
         bool turnActive =
             routeExecutor.state == ROUTE_STATE_TURNING ||
@@ -610,384 +936,551 @@ if (stepCounter <= 5 && observationAvailable) {
             routeExecutor.turnController.state == TURN_STATE_PIVOTING ||
             routeExecutor.turnController.state == TURN_STATE_ACQUIRING_LINE;
 
-        if (junctionLockoutActive && observationAvailable &&
-            odometry.pose.distance_mm - junctionLockoutStartDistance >=
-                JUNCTION_CLEARANCE_DISTANCE_MM) {
-            if (intersectionObservation.pattern == PATTERN_NORMAL_LINE &&
+        bool insideMarkerZone =
+            markerDepartureActive &&
+            (odometry.pose.distance_mm - markerDepartureDistance) <
+                MARKER_ZONE_CLEARANCE_MM;
+        if (markerDepartureActive && !turnActive && !insideMarkerZone) {
+            markerDepartureActive = false;
+        }
+
+        line_controller_set_rear_fallback(&lineController, !insideMarkerZone);
+
+        // 4B. Detect symmetric red Goal ring halo (Sibil.wbt) relative to adaptive white floor
+        if (
+            observationAvailable &&
+            !turnActive &&
+            !scanningJunction &&
+            !insideMarkerZone
+        ) {
+            double whiteBase = calibration.liveWhiteRef;
+            double haloCeil = whiteBase - RING_HALO_DROP_MIN_RAW;
+            double haloFloor = whiteBase - RING_HALO_DROP_MAX_RAW;
+            bool haloHitThisStep = false;
+            for (int r = ROW_FRONT; r <= ROW_MIDDLE; r++) {
+                if (sensorFrame.valid[r][0] && sensorFrame.valid[r][1] &&
+                    sensorFrame.valid[r][5] && sensorFrame.valid[r][6]) {
+                    double r0 = sensorFrame.raw[r][0];
+                    double r1 = sensorFrame.raw[r][1];
+                    double r5 = sensorFrame.raw[r][5];
+                    double r6 = sensorFrame.raw[r][6];
+
+                    bool rightHalo =
+                        (r0 <= haloCeil && r0 >= haloFloor) ||
+                        (r1 <= haloCeil && r1 >= haloFloor);
+                    bool leftHalo =
+                        (r5 <= haloCeil && r5 >= haloFloor) ||
+                        (r6 <= haloCeil && r6 >= haloFloor);
+
+                    if (rightHalo && leftHalo) {
+                        haloHitThisStep = true;
+                    }
+                }
+            }
+
+            if (haloHitThisStep) {
+                ringHaloFrames++;
+                if (ringHaloFrames >= 2) {
+                    lastRingHaloDist_mm = odometry.pose.distance_mm;
+                }
+            } else {
+                ringHaloFrames = 0;
+            }
+        }
+
+        // 4C. Live line-width adaptation (5-10mm thin lines vs 15-25mm wide lines)
+        if (
+            observationAvailable &&
+            !turnActive &&
+            !scanningJunction &&
+            !probingGap &&
+            !insideMarkerZone &&
+            intersectionObservation.pattern == PATTERN_NORMAL_LINE &&
+            intersectionObservation.activeCount[ROW_MIDDLE] >= 1 &&
+            intersectionObservation.activeCount[ROW_MIDDLE] <= 3
+        ) {
+            double wNow = (double)intersectionObservation.activeCount[ROW_MIDDLE];
+            smoothedLineWidthSensors = 0.92 * smoothedLineWidthSensors + 0.08 * wNow;
+        }
+        bool thinLineMode = (smoothedLineWidthSensors < 2.15);
+        intersection_tracker_set_branch_confirm_frames(
+            &intersectionTracker,
+            thinLineMode ? BRANCH_CONFIRM_THIN_FRAMES : BRANCH_CONFIRM_FRAMES
+        );
+        junction_analyzer_set_min_row_hits(
+            &junctionAnalyzer,
+            thinLineMode ? JUNCTION_MIN_ROW_HITS_THIN : JUNCTION_MIN_ROW_HITS
+        );
+
+        // 5. Update post-junction lockout clearance
+        if (
+            junctionLockoutActive &&
+            observationAvailable &&
+            (odometry.pose.distance_mm - junctionLockoutStartDistance) >=
+                JUNCTION_CLEARANCE_DISTANCE_MM
+        ) {
+            if (
+                intersectionObservation.pattern == PATTERN_NORMAL_LINE &&
                 !intersectionObservation.possibleIntersection &&
-                !intersectionObservation.lineLost) {
+                !intersectionObservation.lineLost
+            ) {
                 junctionLockoutNormalFrames++;
             } else {
                 junctionLockoutNormalFrames = 0;
             }
+
             if (junctionLockoutNormalFrames >= JUNCTION_REARM_NORMAL_FRAMES) {
                 junctionLockoutActive = false;
                 intersection_tracker_init(&intersectionTracker);
-                printf("JUNCTION LOCKOUT CLEARED\n");
-                printf("JUNCTION DETECTOR REARMED\n");
             }
         }
 
-        bool recoveryCooldownActive =
-            lineRecoveryCooldownFrames > 0;
-
-        if (observationAvailable && !turnActive && !junctionLockoutActive &&
-            !lineRecoveryActive && !recoveryCooldownActive) {
-
-            if (intersectionObservation.possibleIntersection) {
-                if (!junctionCandidateActive) {
-                    junctionCandidateActive = true;
-                    junctionCandidateStartDistance =
-                        odometry.pose.distance_mm;
-                    double cardinalStep = MAZE_PI / 2.0;
-                    junctionScanHeading_rad = normalize_angle_rad(
-                        round(odometry.pose.heading_rad / cardinalStep) *
-                        cardinalStep);
-                }
-            } else {
-                junctionCandidateActive = false;
-            }
-
-            bool trackerUpdated =
-                intersection_tracker_update(
-                    &intersectionTracker,
-                    &intersectionObservation,
-                    &trackedEvent
-                );
-
-
-            if (
-                trackerUpdated &&
-                trackedEvent.newlyDetected
-            ) {
-
-                if (
-                    trackedEvent.type ==
-                    EVENT_BRANCH_CANDIDATE
-                ) {
-
-                    printf("\nJUNCTION CONFIRMED; scanning exits.\n");
-                    junction_analyzer_begin(&junctionAnalyzer,
-                                            junctionCandidateActive
-                                                ? junctionCandidateStartDistance
-                                                : odometry.pose.distance_mm);
-                    scanningJunction = true;
-                    junctionCandidateActive = false;
-                    scanRightFrontCluster = false;
-                    printf("JUNCTION CENTERING: target=%.1f mm axle-from-front-sensors=%.1f mm heading=%.3f rad\n",
-                           JUNCTION_SCAN_DISTANCE_MM,
-                           DRIVE_AXLE_REARWARD_OFFSET_MM +
-                               FRONT_SENSOR_ROW_FORWARD_OFFSET_MM,
-                           junctionScanHeading_rad);
-                }
-
-
-                else if (
-                    trackedEvent.type ==
-                    EVENT_LINE_LOST
-                ) {
-
-                    printf(
-                        scanningJunction
-                            ? "\nLINE LOST DURING JUNCTION SCAN: CONTINUING BOUNDED SCAN\n"
-                            : "\nLINE LOSS CONFIRMED. Safe stop requested.\n"
-                    );
-
-                    if (!scanningJunction)
-                        holdForInspection = true;
-                }
-            }
-        }
-
-
-        // ==================================
-        // 5. UPDATE ODOMETRY
-        // ==================================
-
-        bool odometryValid =
-            odometry_update(
-                &odometry,
-                &devices,
-                dt_seconds
-            );
-
-
-        if (!odometryValid) {
-
-            fprintf(
-                stderr,
-                "WARNING: Odometry update failed.\n"
-            );
-        }
-
-        if (scanningJunction && observationAvailable) {
-            int scanRightCount = 0;
-            for (int sensor = 0; sensor < 3; sensor++) {
-                if (intersectionObservation.activeMask[ROW_FRONT] &
-                    (uint8_t)(1u << sensor))
-                    scanRightCount++;
-            }
-            if (scanRightCount >= 2)
-                scanRightFrontCluster = true;
-
-            if (stepCounter - lastScanLogStep >= 100) {
-                printf("JUNCTION SCAN DISTANCE: %.1f mm heading=%.3f rad\n",
-                       odometry.pose.distance_mm -
-                       junctionAnalyzer.start_distance_mm,
-                       odometry.pose.heading_rad);
-                printf("JUNCTION SCAN MASKS: F=%02X M=%02X R=%02X\n",
-                       intersectionObservation.activeMask[ROW_FRONT],
-                       intersectionObservation.activeMask[ROW_MIDDLE],
-                       intersectionObservation.activeMask[ROW_REAR]);
-                lastScanLogStep = stepCounter;
-            }
-            MazeDirection heading;
-            NavigationOutput navigationOutput = {0};
-            if (navigation_heading_from_odom(odometry.pose.heading_rad,
-                                             &heading) &&
-                junction_analyzer_update(&junctionAnalyzer,
-                                         &intersectionObservation, heading,
-                                         odometry.pose.distance_mm,
-                                         navigation.has_current_node &&
-                                         !navigation.root_is_virtual,
-                                         &junctionAnalysis) &&
-                junctionAnalysis.complete) {
-                scanningJunction = false;
-                junctionCandidateActive = false;
-                if (!junctionAnalysis.aborted) {
-                    if (scanRightFrontCluster &&
-                        !junctionAnalysis.right_evidence) {
-                        junctionAnalysis.right_evidence = true;
-                        junctionAnalysis.right_front_hits =
-                            JUNCTION_MIN_ROW_HITS;
-                        printf("RIGHT EXIT CONFIRMED FROM FRONT SCAN CLUSTER\n");
-                    }
-                    if (scanRightFrontCluster &&
-                        junctionAnalysis.right_evidence &&
-                        junctionAnalysis.left_evidence) {
-                        /* On this robot the boundary sensor at index 4 is
-                           also active while entering the right branch.  A
-                           strong front-right cluster therefore disambiguates
-                           that apparent left branch. */
-                        junctionAnalysis.left_evidence = false;
-                        junctionAnalysis.left_front_hits = 0;
-                        junctionAnalysis.left_middle_hits = 0;
-                        printf("LEFT EXIT REJECTED: RIGHT BRANCH BOUNDARY PATTERN\n");
-                    }
-                    printf("JUNCTION SCAN COMPLETE: samples=%lu distance=%.1f mm\n",
-                           (unsigned long)junctionAnalysis.sample_count,
-                           junctionAnalysis.scan_distance_mm);
-                    printf("JUNCTION HEADING: absolute=%d odom=%.2f rad\n",
-                           heading, odometry.pose.heading_rad);
-                    printf("JUNCTION EXITS: LEFT=%d RIGHT=%d STRAIGHT=%d BACK=%d\n",
-                           junctionAnalysis.left_evidence ? EXIT_OPEN : EXIT_UNKNOWN,
-                           junctionAnalysis.right_evidence ? EXIT_OPEN : EXIT_UNKNOWN,
-                           junctionAnalysis.straight_evidence ? EXIT_OPEN : EXIT_UNKNOWN,
-                           navigation.root_is_virtual ? EXIT_UNKNOWN : EXIT_OPEN);
-                    printf("INCOMING PATH IDENTIFIED: %s\n",
-                           navigation.root_is_virtual ? "NO_PREVIOUS_NODE" : "BACK_OPEN");
-                    printf("EXIT EVIDENCE: LEFT F=%lu M=%lu; RIGHT F=%lu M=%lu; STRAIGHT F=%lu M=%lu\n",
-                           (unsigned long)junctionAnalysis.left_front_hits,
-                           (unsigned long)junctionAnalysis.left_middle_hits,
-                           (unsigned long)junctionAnalysis.right_front_hits,
-                           (unsigned long)junctionAnalysis.right_middle_hits,
-                           (unsigned long)junctionAnalysis.straight_front_hits,
-                           (unsigned long)junctionAnalysis.straight_middle_hits);
-                    printf("EXIT MAP ABSOLUTE: N=%d E=%d S=%d W=%d\n",
-                           junctionAnalysis.exits[DIRECTION_NORTH],
-                           junctionAnalysis.exits[DIRECTION_EAST],
-                           junctionAnalysis.exits[DIRECTION_SOUTH],
-                           junctionAnalysis.exits[DIRECTION_WEST]);
-                    NavigationObservation no = {0};
-                    no.node_confirmed = true;
-                    no.x_mm = odometry.pose.x_mm;
-                    no.y_mm = odometry.pose.y_mm;
-                    no.heading = heading;
-                    for (int d = 0; d < 4; d++)
-                        no.exits[d] = EXIT_UNKNOWN;
-
-                    /* Rebuild absolute exits from the current physical
-                       heading.  The analyzer evidence is relative to the
-                       robot; keeping that conversion here prevents a stale
-                       absolute direction from being presented to Navigation. */
-                    MazeDirection leftExit =
-                        maze_mapper_relative_to_absolute(
-                            heading, RELATIVE_LEFT);
-                    MazeDirection rightExit =
-                        maze_mapper_relative_to_absolute(
-                            heading, RELATIVE_RIGHT);
-                    MazeDirection straightExit =
-                        maze_mapper_relative_to_absolute(
-                            heading, RELATIVE_STRAIGHT);
-                    MazeDirection backExit =
-                        maze_mapper_relative_to_absolute(
-                            heading, RELATIVE_BACK);
-
-                    if (junctionAnalysis.left_evidence)
-                        no.exits[leftExit] = EXIT_OPEN;
-                    if (junctionAnalysis.right_evidence)
-                        no.exits[rightExit] = EXIT_OPEN;
-                    if (junctionAnalysis.straight_evidence)
-                        no.exits[straightExit] = EXIT_OPEN;
-                    if (navigation.has_current_node &&
-                        !navigation.root_is_virtual)
-                        no.exits[backExit] = EXIT_OPEN;
-                    no.distance_from_previous_mm =
-                        odometry.pose.distance_mm - previousNodeDistance;
-                    RouteExecutionOutput arrivalOutput = {0};
-                    bool arrivalAccepted = route_executor_update(
-                        &routeExecutor, &devices, &lineEstimates,
-                        &lineCommand, true, dt_seconds, &arrivalOutput);
-                    if (!arrivalAccepted || arrivalOutput.failed) {
-                        printf("ERROR: INITIAL/EDGE ARRIVAL HANDOFF FAILED; state=%d\n",
-                               routeExecutor.state);
-                        holdForInspection = true;
-                    } else if (navigation_update(&navigation, &no,
-                                          &navigationOutput) &&
-                        navigationOutput.valid &&
-                        navigationOutput.decision.valid) {
-                        /* A solver decision must agree with the physical exit
-                           evidence from this scan.  This also protects against
-                           a stale absolute-direction entry in the map. */
-                        MazeDirection selectedDirection =
-                            navigationOutput.decision.absolute_direction;
-                        if (selectedDirection > DIRECTION_WEST ||
-                            no.exits[selectedDirection] != EXIT_OPEN) {
-                            printf("DFS DECISION REJECTED: selected=%d state=%d; "
-                                   "scanned exit is not open\n",
-                                   selectedDirection,
-                                   selectedDirection <= DIRECTION_WEST
-                                       ? no.exits[selectedDirection] : -1);
-
-                            const MazeRelativeDirection priority[] = {
-                                RELATIVE_STRAIGHT,
-                                RELATIVE_LEFT,
-                                RELATIVE_RIGHT,
-                                RELATIVE_BACK
-                            };
-                            bool replacementFound = false;
-                            for (size_t pi = 0;
-                                 pi < sizeof(priority) / sizeof(priority[0]);
-                                 ++pi) {
-                                MazeDirection candidate =
-                                    maze_mapper_relative_to_absolute(
-                                        heading, priority[pi]);
-                                if (no.exits[candidate] == EXIT_OPEN) {
-                                    MazeSolverDecision replacement = {0};
-                                    if (maze_solver_build_direction_decision(
-                                            &replacement,
-                                            SOLVER_ACTION_EXPLORE_NEW_EXIT,
-                                            heading, candidate, -1, false,
-                                            UINT16_MAX)) {
-                                        navigationOutput.decision = replacement;
-                                        replacementFound = true;
-                                        printf("CONFIRMED EXIT FALLBACK: "
-                                               "absolute=%d relative=%d\n",
-                                               candidate, priority[pi]);
-                                    }
-                                    break;
-                                }
-                            }
-                            if (!replacementFound) {
-                                printf("ERROR: NO CONFIRMED EXIT FOR DFS DECISION\n");
-                                holdForInspection = true;
-                            }
-                        }
-                        if (holdForInspection)
-                            navigationOutput.decision.valid = false;
-                        printf("NODE REGISTERED: node=%u\n",
-                               navigationOutput.current_node);
-                        printf("DFS ACTION: action=%d absolute=%d relative=%d\n",
-                               navigationOutput.decision.action,
-                               navigationOutput.decision.absolute_direction,
-                               navigationOutput.decision.relative_direction);
-                        previousNodeDistance = odometry.pose.distance_mm;
-                        if (route_executor_start(&routeExecutor,
-                                                 &navigationOutput.decision)) {
-                            printf("ROUTE EXECUTION STARTED: state=%d\n",
-                                   routeExecutor.state);
-                            if (navigationOutput.decision.relative_direction ==
-                                RELATIVE_STRAIGHT) {
-                                straightDepartureActive = true;
-                                straightDepartureStartDistance =
-                                    odometry.pose.distance_mm;
-                                printf("JUNCTION DEPARTURE START: STRAIGHT\n");
-                            }
-                        } else {
-                            printf("ERROR: ROUTE EXECUTOR START FAILED\n");
-                            holdForInspection = true;
-                        }
-                    } else {
-                        holdForInspection = true;
-                    }
-                } else {
-                    printf("JUNCTION SCAN ABORTED: analyzer timeout or incomplete evidence\n");
-                    holdForInspection = true;
-                }
-            }
-        }
-
-
-        // ==================================
-        // 6. CALCULATE LINE CONTROL
-        // ==================================
-
+        // 6. Compute 3-row fused PD + geometric preview line control
         lineCommand.valid = false;
-
-        if (lineRecoveryActive)
-            lineRecoveryElapsedSeconds += dt_seconds;
-
-
-        if (
-            lineAvailable &&
-            !holdForInspection
-        ) {
-
+        if (lineAvailable) {
+            // Feed current speed for speed-dependent KP scaling (tighter tracking at high speed)
+            line_controller_set_speed(
+                &lineController,
+                odometry.pose.linear_velocity_mm_s / 1000.0
+            );
             line_controller_update(
                 &lineController,
                 &lineEstimates,
                 dt_seconds,
                 &lineCommand
             );
-            if (lineCommand.valid)
+            if (lineCommand.valid && !scanningJunction) {
                 lastValidLineCommand = lineCommand;
-        }
-
-        if (!scanningJunction && !junctionCandidateActive &&
-            routeExecutor.state == ROUTE_STATE_FOLLOWING_EDGE &&
-            !lineCommand.valid) {
-            if (!lineRecoveryActive && !lineLossLatched) {
-                lineLossLatched = true;
-                printf("LINE TRACKING LOST: no valid front/middle estimate; stopping\n");
-                print_line_loss_diagnostics(stepCounter, &sensorFrame,
-                                            &lineEstimates, &lineController);
-                lineRecoveryActive = true;
-                lineRecoveryStartDistance = odometry.pose.distance_mm;
-                lineRecoveryElapsedSeconds = 0.0;
-                lineRecoveryValidFrames = 0;
-                lineRecoveryInitialDirection =
-                    lastValidLineCommand.angular_velocity_rad_s < 0.0
-                        ? -1.0
-                        : 1.0;
-                // A line-loss/recovery sequence is not a junction.  Clear
-                // any branch candidate accumulated immediately before loss
-                // so it cannot be confirmed when recovery finishes.
-                intersection_tracker_init(&intersectionTracker);
-                printf("LINE LOSS RECOVERY STARTED\n");
             }
         }
 
-        if (lineRecoveryActive) {
-            const LineEstimate *middleEstimate =
-                &lineEstimates.rows[ROW_MIDDLE];
-            bool stableMiddleLine =
-                lineCommand.valid && middleEstimate->valid &&
-                !middleEstimate->ambiguous &&
-                middleEstimate->cluster_count == 1 &&
-                fabs(middleEstimate->position_mm) <= 5.0;
+        // 7. Track confirmed branch or dead-end events
+        bool nodeHandledThisStep = false;
 
-            // Count consecutive, usable middle-row observations. Any gap or
-            // ambiguous/out-of-range reading restarts the confirmation time.
+        if (
+            observationAvailable &&
+            routeExecutor.state == ROUTE_STATE_FOLLOWING_EDGE &&
+            !turnActive &&
+            !insideMarkerZone &&
+            !junctionLockoutActive &&
+            !scanningJunction &&
+            !probingGap &&
+            !lineRecoveryActive
+        ) {
+            bool trackerUpdated = intersection_tracker_update(
+                &intersectionTracker,
+                &intersectionObservation,
+                &trackedEvent
+            );
+
+            if (trackerUpdated && trackedEvent.newlyDetected) {
+
+                if (trackedEvent.type == EVENT_BRANCH_CANDIDATE) {
+                    // Reject single-row outer-edge graze while actively sweeping a tight
+                    // smooth curve (e.g., R=260 mm 180-deg hairpin on 20-25 mm lines).
+                    bool tightCurveGraze =
+                        fabs(odometry.pose.angular_velocity_rad_s) > 2.0 &&
+                        !intersectionObservation.widePattern &&
+                        !intersectionObservation.multipleClusters &&
+                        !(intersectionObservation.leftActivity &&
+                          intersectionObservation.rightActivity) &&
+                        !(intersectionObservation.activeCount[ROW_FRONT] >= 4 &&
+                          intersectionObservation.activeCount[ROW_MIDDLE] >= 4);
+
+                    if (tightCurveGraze) {
+                        intersection_tracker_init(&intersectionTracker);
+                    } else {
+                        double lockHeading = nearest_cardinal_rad(odometry.pose.heading_rad);
+                        junction_analyzer_begin(
+                            &junctionAnalyzer,
+                            odometry.pose.distance_mm,
+                            lockHeading
+                        );
+                        scanningJunction = true;
+                        straightCorridorFrames = 0;
+                        printf("\nJUNCTION CONFIRMED at d=%.1f mm; centering axle on line...\n",
+                               odometry.pose.distance_mm);
+                    }
+                } else if (trackedEvent.type == EVENT_LINE_LOST) {
+                    bool wasCentered =
+                        !lastValidLineCommand.valid ||
+                        fabs(lastValidLineCommand.lateral_error_mm) <=
+                            DEAD_END_MAX_LATERAL_ERROR_MM;
+
+                    if (wasCentered) {
+                        double trueRad = odometry.pose.heading_rad;
+                        double proj = DEAD_END_TIP_PROJECTION_MM;
+                        double nodeX = odometry.pose.x_mm + proj * cos(trueRad);
+                        double nodeY = odometry.pose.y_mm + proj * sin(trueRad);
+                        double distFromStart = hypot(
+                            nodeX - INITIAL_POSE_X_MM,
+                            nodeY - INITIAL_POSE_Y_MM
+                        );
+                        bool redRingGoal =
+                            (odometry.pose.distance_mm - lastRingHaloDist_mm) <=
+                                RING_HALO_TO_DEADEND_MAX_MM &&
+                            distFromStart >= GOAL_MIN_DISTANCE_FROM_START_MM;
+
+                        if (redRingGoal) {
+                            // Red-ring Goal in Sibil.wbt: confirm immediately!
+                            MazeDirection heading = DIRECTION_EAST;
+                            if (navigation_heading_from_odom(trueRad, &heading)) {
+                                double edgeDist =
+                                    (odometry.pose.distance_mm - previousNodeUnsignedDistance) + proj;
+                                if (edgeDist < 50.0) {
+                                    edgeDist = hypot(nodeX - previousNodeX_mm, nodeY - previousNodeY_mm);
+                                }
+                                markerDepartureActive = true;
+                                markerDepartureDistance = odometry.pose.distance_mm;
+                                printf("\nGOAL RED-RING DETECTED ON-LINE at d=%.1f mm; 180-deg return!\n",
+                                       odometry.pose.distance_mm);
+
+                                NavigationObservation no = {0};
+                                no.node_confirmed = true;
+                                no.x_mm = nodeX;
+                                no.y_mm = nodeY;
+                                no.heading = heading;
+                                for (int d = 0; d < 4; d++) no.exits[d] = EXIT_BLOCKED;
+                                MazeDirection backExit =
+                                    maze_mapper_relative_to_absolute(heading, RELATIVE_BACK);
+                                no.exits[backExit] = EXIT_OPEN;
+                                no.distance_from_previous_mm = edgeDist;
+                                no.goal_detected = true;
+
+                                handle_confirmed_node(
+                                    &g_navigation,
+                                    &routeExecutor,
+                                    &devices,
+                                    &odometry,
+                                    &no,
+                                    proj,
+                                    NULL,
+                                    &nodeCtx
+                                );
+                                nodeHandledThisStep = true;
+                            }
+                        } else {
+                            // Enter straight Gap-Bridge / Dead-End Probe:
+                            // Bridges 20-65 mm intentional Line Gaps seamlessly; confirms
+                            // real Dead End after 78 mm while axle is STILL on the line!
+                            probingGap = true;
+                            gapProbeStartDist = odometry.pose.distance_mm;
+                            gapProbeHeading = trueRad;
+                            gapReacquireFrames = 0;
+                            straightCorridorFrames = 0;
+                        }
+                    } else {
+                        // Slipped off side: rotate strictly in place back onto line
+                        lineRecoveryActive = true;
+                        lineRecoveryStartDistance = odometry.pose.distance_mm;
+                        lineRecoveryElapsedSeconds = 0.0;
+                        lineRecoveryValidFrames = 0;
+                        lineRecoveryInitialDirection =
+                            lastValidLineCommand.lateral_error_mm >= 0.0 ? 1.0 : -1.0;
+                        intersection_tracker_init(&intersectionTracker);
+                        printf("\nOFF-SIDE LINE LOSS (err=%.1f mm); in-place line re-lock\n",
+                               lastValidLineCommand.lateral_error_mm);
+                    }
+                }
+            }
+        }
+
+        // 7B. Handle active Line-Gap Bridge vs Dead-End Confirmation Probe
+        if (probingGap && observationAvailable && !nodeHandledThisStep) {
+            double probedDist = odometry.pose.distance_mm - gapProbeStartDist;
+
+            if (intersectionObservation.possibleIntersection) {
+                // Re-entered directly into a junction/pad across the gap
+                probingGap = false;
+                intersection_tracker_init(&intersectionTracker);
+            } else {
+                bool lineSeenAcrossGap =
+                    (intersectionObservation.activeCount[ROW_FRONT] >= 1 &&
+                     intersectionObservation.activeCount[ROW_FRONT] <= 4) ||
+                    (intersectionObservation.activeCount[ROW_MIDDLE] >= 1 &&
+                     intersectionObservation.activeCount[ROW_MIDDLE] <= 4);
+
+                if (lineSeenAcrossGap) {
+                    gapReacquireFrames++;
+                } else {
+                    gapReacquireFrames = 0;
+                }
+
+                if (gapReacquireFrames >= GAP_REACQUIRE_FRAMES) {
+                    probingGap = false;
+                    intersection_tracker_init(&intersectionTracker);
+                    line_controller_reset(&lineController);
+                    printf("\nLINE GAP BRIDGED cleanly (gap=%.1f mm) — continuing!\n",
+                           probedDist);
+                } else if (probedDist >= GAP_MAX_BRIDGE_MM) {
+                    probingGap = false;
+                    MazeDirection heading = DIRECTION_EAST;
+                    if (navigation_heading_from_odom(odometry.pose.heading_rad, &heading)) {
+                        double trueRad = odometry.pose.heading_rad;
+                        double proj = fmax(12.0, DEAD_END_TIP_PROJECTION_MM - probedDist);
+                        double nodeX = odometry.pose.x_mm + proj * cos(trueRad);
+                        double nodeY = odometry.pose.y_mm + proj * sin(trueRad);
+                        double edgeDist =
+                            (odometry.pose.distance_mm - previousNodeUnsignedDistance) + proj;
+                        if (edgeDist < 50.0) {
+                            edgeDist = hypot(nodeX - previousNodeX_mm, nodeY - previousNodeY_mm);
+                        }
+
+                        printf("\nDEAD END ON-LINE at d=%.1f mm (probed %.1f mm); 180-deg pivot!\n",
+                               odometry.pose.distance_mm, probedDist);
+
+                        NavigationObservation no = {0};
+                        no.node_confirmed = true;
+                        no.x_mm = nodeX;
+                        no.y_mm = nodeY;
+                        no.heading = heading;
+                        for (int d = 0; d < 4; d++) no.exits[d] = EXIT_BLOCKED;
+                        MazeDirection backExit =
+                            maze_mapper_relative_to_absolute(heading, RELATIVE_BACK);
+                        no.exits[backExit] = EXIT_OPEN;
+                        no.distance_from_previous_mm = edgeDist;
+                        no.goal_detected = false;
+
+                        handle_confirmed_node(
+                            &g_navigation,
+                            &routeExecutor,
+                            &devices,
+                            &odometry,
+                            &no,
+                            proj,
+                            NULL,
+                            &nodeCtx
+                        );
+                        nodeHandledThisStep = true;
+                    }
+                }
+            }
+        }
+
+        // 7C. Speed-run straight-through junction detection.
+        // During speed-run, the robot may pass straight through junctions without
+        // a branch being detected. Track distance traveled and force node
+        // confirmation when we reach the expected next node, keeping navigation
+        // state in sync with the speed-run route.
+        if (
+            g_navigation.mode == NAV_MODE_SPEED_RUN &&
+            g_navigation.speed_route.valid &&
+            g_navigation.route_step_index < g_navigation.speed_route.step_count &&
+            routeExecutor.state == ROUTE_STATE_FOLLOWING_EDGE &&
+            !turnActive &&
+            !insideMarkerZone &&
+            !junctionLockoutActive &&
+            !scanningJunction &&
+            !probingGap &&
+            !lineRecoveryActive &&
+            !nodeHandledThisStep
+        ) {
+            const PathStep *step =
+                &g_navigation.speed_route.steps[g_navigation.route_step_index];
+            double traveled =
+                odometry.pose.distance_mm - previousNodeUnsignedDistance;
+            double expectedDist = step->distance_mm - 40.0;  // 40mm tolerance
+
+            if (traveled >= expectedDist && expectedDist > 0.0) {
+                NavigationObservation no = {0};
+                no.node_confirmed = true;
+                no.x_mm = odometry.pose.x_mm;
+                no.y_mm = odometry.pose.y_mm;
+                no.heading = g_navigation.current_heading;
+                for (int d = 0; d < 4; d++)
+                    no.exits[d] = EXIT_BLOCKED;
+                MazeDirection backExit =
+                    maze_mapper_relative_to_absolute(g_navigation.current_heading,
+                                                     RELATIVE_BACK);
+                no.exits[backExit] = EXIT_OPEN;
+                no.distance_from_previous_mm = traveled;
+                no.goal_detected = false;
+
+                printf(
+                    "SPEED-RUN STRAIGHT-THRU NODE at d=%.1f mm (expected=%.1f mm)\n",
+                    traveled, step->distance_mm);
+
+                handle_confirmed_node(
+                    &g_navigation,
+                    &routeExecutor,
+                    &devices,
+                    &odometry,
+                    &no,
+                    0.0,
+                    NULL,
+                    &nodeCtx
+                );
+                // After straight-thru confirmation during speed-run, force a
+                // stop-and-center so odometry drift doesn't cause us to lose
+                // the line on the next edge. Re-anchor position on the known
+                // node and lock onto the line before continuing.
+                robot_devices_set_wheel_speeds(&devices, 0.0, 0.0);
+                line_controller_reset(&lineController);
+                intersection_tracker_init(&intersectionTracker);
+                junctionLockoutActive = false;
+                junctionLockoutNormalFrames = 0;
+                printf("SPEED-RUN STRAIGHT-THRU: stopped and centered on line\n");
+                // NOTE: route_step_index is already incremented by
+                // navigation_update -> complete_pending_traversal inside
+                // handle_confirmed_node. Do NOT increment again here.
+                nodeHandledThisStep = true;
+            }
+        }
+
+        // 8. Straight-corridor heading snap (sustained straight + low yaw rate)
+        if (
+            routeExecutor.state == ROUTE_STATE_FOLLOWING_EDGE &&
+            !turnActive &&
+            !scanningJunction &&
+            !probingGap &&
+            !lineRecoveryActive &&
+            lineCommand.valid &&
+            !lineCommand.used_fallback &&
+            fabs(lineCommand.lateral_error_mm) <= ODOMETRY_HEADING_SNAP_ERROR_MM &&
+            fabs(lineCommand.preview_error_mm) <= ODOMETRY_HEADING_SNAP_PREVIEW_MM &&
+            fabs(odometry.pose.angular_velocity_rad_s) <= ODOMETRY_HEADING_SNAP_MAX_YAW_RAD_S
+        ) {
+            straightCorridorFrames++;
+            if (straightCorridorFrames >= ODOMETRY_HEADING_SNAP_STABLE_FRAMES) {
+                double snapAlpha = odometry.pose.using_imu_heading
+                    ? ODOMETRY_HEADING_SNAP_ALPHA_IMU
+                    : ODOMETRY_HEADING_SNAP_ALPHA_ENC;
+                odometry_blend_heading_toward_cardinal(&odometry, snapAlpha);
+            }
+        } else {
+            straightCorridorFrames = 0;
+        }
+
+        // 9. Handle active junction scan + on-line axle centering
+        if (scanningJunction && observationAvailable && !nodeHandledThisStep) {
+            MazeDirection heading = DIRECTION_EAST;
+
+            if (
+                navigation_heading_from_odom(odometry.pose.heading_rad, &heading) &&
+                junction_analyzer_update(
+                    &junctionAnalyzer,
+                    &intersectionObservation,
+                    heading,
+                    odometry.pose.distance_mm,
+                    dt_seconds,
+                    true,
+                    &junctionAnalysis
+                ) &&
+                junctionAnalysis.complete
+            ) {
+                scanningJunction = false;
+
+                if (junctionAnalysis.aborted) {
+                    printf("ERROR: JUNCTION SCAN ABORTED (dist=%.1f mm)\n",
+                           junctionAnalysis.scan_distance_mm);
+                    holdForInspection = true;
+                    route_executor_reset(&routeExecutor);
+                    emergency_stop(&devices);
+                    continue;
+                }
+
+                double distFromStart = hypot(
+                    odometry.pose.x_mm - INITIAL_POSE_X_MM,
+                    odometry.pose.y_mm - INITIAL_POSE_Y_MM
+                );
+
+                bool goalDetected =
+                    (junctionAnalysis.goal_pad_detected ||
+                     junctionAnalysis.ring_marker_detected) &&
+                    distFromStart >= GOAL_MIN_DISTANCE_FROM_START_MM;
+
+                if (goalDetected ||
+                    junctionAnalysis.goal_pad_detected ||
+                    junctionAnalysis.ring_marker_detected) {
+                    markerDepartureActive = true;
+                    markerDepartureDistance = odometry.pose.distance_mm;
+                }
+
+                // True traveled arc length (accurate on BOTH 90° edges AND curved/diagonal paths!)
+                double edgeDist =
+                    odometry.pose.distance_mm - previousNodeUnsignedDistance;
+                if (edgeDist < 50.0) {
+                    edgeDist = hypot(
+                        odometry.pose.x_mm - previousNodeX_mm,
+                        odometry.pose.y_mm - previousNodeY_mm
+                    );
+                }
+
+                printf(
+                    "JUNCTION COMPLETE: dist=%.1f/%.1f mm | L=%d(%lu/%lu) R=%d(%lu/%lu) "
+                    "S=%d(%lu/%lu) | pad=%d ring=%d goal=%d | N=%d E=%d S=%d W=%d\n",
+                    junctionAnalysis.scan_distance_mm,
+                    junctionAnalysis.target_advance_mm,
+                    junctionAnalysis.left_evidence ? 1 : 0,
+                    (unsigned long)junctionAnalysis.left_front_hits,
+                    (unsigned long)junctionAnalysis.left_middle_hits,
+                    junctionAnalysis.right_evidence ? 1 : 0,
+                    (unsigned long)junctionAnalysis.right_front_hits,
+                    (unsigned long)junctionAnalysis.right_middle_hits,
+                    junctionAnalysis.straight_evidence ? 1 : 0,
+                    (unsigned long)junctionAnalysis.straight_front_hits,
+                    (unsigned long)junctionAnalysis.straight_middle_hits,
+                    junctionAnalysis.goal_pad_detected ? 1 : 0,
+                    junctionAnalysis.ring_marker_detected ? 1 : 0,
+                    goalDetected ? 1 : 0,
+                    junctionAnalysis.exits[DIRECTION_NORTH],
+                    junctionAnalysis.exits[DIRECTION_EAST],
+                    junctionAnalysis.exits[DIRECTION_SOUTH],
+                    junctionAnalysis.exits[DIRECTION_WEST]
+                );
+
+                // Ignore false branch alarms on smooth S-curves where neither L nor R
+                // nor Goal was confirmed, only a continuous straight line!
+                if (
+                    !junctionAnalysis.left_evidence &&
+                    !junctionAnalysis.right_evidence &&
+                    junctionAnalysis.straight_evidence &&
+                    !junctionAnalysis.goal_pad_detected &&
+                    !junctionAnalysis.ring_marker_detected
+                ) {
+                    intersection_tracker_init(&intersectionTracker);
+                    printf("JUNCTION IGNORED (straight-only S-curve glance)\n");
+                    continue;
+                }
+
+                // Axle is now dead-center ON the junction (projectionAhead = 0.0 mm)
+                NavigationObservation no = {0};
+                no.node_confirmed = true;
+                no.x_mm = odometry.pose.x_mm;
+                no.y_mm = odometry.pose.y_mm;
+                no.heading = heading;
+                for (int d = 0; d < 4; d++) {
+                    no.exits[d] = junctionAnalysis.exits[d];
+                }
+                no.distance_from_previous_mm = edgeDist;
+                no.goal_detected = goalDetected;
+
+                handle_confirmed_node(
+                    &g_navigation,
+                    &routeExecutor,
+                    &devices,
+                    &odometry,
+                    &no,
+                    0.0,
+                    &junctionAnalysis,
+                    &nodeCtx
+                );
+                nodeHandledThisStep = true;
+            }
+        }
+
+        // 10. Handle bounded in-place off-side line recovery
+        if (lineRecoveryActive) {
+            lineRecoveryElapsedSeconds += dt_seconds;
+
+            const LineEstimate *middleEst = &lineEstimates.rows[ROW_MIDDLE];
+            bool stableMiddleLine =
+                lineCommand.valid &&
+                middleEst->valid &&
+                !middleEst->ambiguous &&
+                middleEst->cluster_count == 1 &&
+                fabs(middleEst->position_mm) <= 8.0;
+
             if (stableMiddleLine)
                 lineRecoveryValidFrames++;
             else
@@ -996,283 +1489,359 @@ if (stepCounter <= 5 && observationAvailable) {
             if (lineRecoveryValidFrames >= LINE_RECOVERY_CONFIRM_FRAMES) {
                 lineRecoveryActive = false;
                 lineRecoveryElapsedSeconds = 0.0;
-                lineRecoveryCooldownFrames = 10;
                 junctionLockoutActive = true;
                 junctionLockoutStartDistance = odometry.pose.distance_mm;
                 junctionLockoutNormalFrames = 0;
                 intersection_tracker_init(&intersectionTracker);
                 printf("LINE RECOVERY COMPLETE\n");
+            } else if (
+                lineRecoveryElapsedSeconds * 1000.0 >= LINE_RECOVERY_MAX_DURATION_MS ||
+                (odometry.pose.distance_mm - lineRecoveryStartDistance) >=
+                    LINE_RECOVERY_MAX_DISTANCE_MM
+            ) {
+                lineRecoveryActive = false;
+                holdForInspection = true;
+                printf("LINE RECOVERY FAILED: bounded search exhausted\n");
+                route_executor_reset(&routeExecutor);
+                emergency_stop(&devices);
+                continue;
             }
         }
 
-        if (lineCommand.valid)
-            lineLossLatched = false;
+        // 10B. Aggressive line search: when line is lost during edge following,
+        // move forward while sweeping left/right to re-acquire the line.
+        // This prevents the robot from crawling blindly off the maze during
+        // speed-run returns.
+        LineControlCommand searchCmd = {0};
+        const LineControlCommand *activeLineCommand = &lineCommand;
 
-        if (lineRecoveryCooldownFrames > 0 &&
-            lineCommand.valid) {
-            lineRecoveryCooldownFrames--;
+        if (
+            routeExecutor.state == ROUTE_STATE_FOLLOWING_EDGE &&
+            !turnActive &&
+            !scanningJunction &&
+            !probingGap &&
+            !lineRecoveryActive &&
+            !junctionLockoutActive &&
+            !insideMarkerZone &&
+            !lineCommand.valid
+        ) {
+            if (!lineSearchActive) {
+                lineSearchActive = true;
+                lineSearchStartDistance = odometry.pose.distance_mm;
+                lineSearchElapsedSeconds = 0.0;
+                lineSearchDirection = 1.0;
+                printf("\nLINE SEARCH ACTIVE: sweeping forward to re-acquire line\n");
+            }
         }
 
+        if (lineSearchActive) {
+            lineSearchElapsedSeconds += dt_seconds;
 
-        // ==================================
-        // 7. EXECUTE THE CURRENT NAVIGATION DECISION
-        // ==================================
+            // If line is re-acquired, end search and resume normal tracking.
+            if (lineCommand.valid) {
+                lineSearchActive = false;
+                intersection_tracker_init(&intersectionTracker);
+                line_controller_reset(&lineController);
+                printf("LINE SEARCH: re-acquired line after %.1f s, resuming tracking\n",
+                       lineSearchElapsedSeconds);
+            } else if (
+                lineSearchElapsedSeconds * 1000.0 >= 4000.0 ||
+                (odometry.pose.distance_mm - lineSearchStartDistance) >= 500.0
+            ) {
+                // Search exhausted: stop and give up.
+                lineSearchActive = false;
+                holdForInspection = true;
+                emergency_stop(&devices);
+                printf("LINE SEARCH FAILED: timed out after %.1f s\n",
+                       lineSearchElapsedSeconds);
+                continue;
+            } else {
+                // Sweep forward while searching: alternate direction every 500 ms.
+                double phase = fmod(lineSearchElapsedSeconds * 1000.0, 1000.0);
+                double sweepAngular = (phase < 500.0)
+                    ? lineSearchDirection * TURN_ACQUIRE_SWEEP_ANGULAR_RAD_S
+                    : -lineSearchDirection * TURN_ACQUIRE_SWEEP_ANGULAR_RAD_S;
 
-        const LineControlCommand *activeLineCommand = &lineCommand;
+                memset(&searchCmd, 0, sizeof(searchCmd));
+                searchCmd.valid = true;
+                searchCmd.lateral_error_mm = 0.0;
+                searchCmd.angular_velocity_rad_s = clamp_double(
+                    sweepAngular, -LINE_MAX_ANGULAR_VELOCITY, LINE_MAX_ANGULAR_VELOCITY
+                );
+                searchCmd.speed_limit_m_s = TURN_ACQUIRE_SEARCH_SPEED_M_S;
+
+                activeLineCommand = &searchCmd;
+
+                if (stepCounter % DEBUG_INTERVAL_STEPS == 0) {
+                    printf("LINE SEARCH: t=%.1f s v=%.2f w=%.2f\n",
+                           lineSearchElapsedSeconds,
+                           TURN_ACQUIRE_SEARCH_SPEED_M_S,
+                           sweepAngular);
+                }
+            }
+        }
+
+        if (missionComplete || holdForInspection) {
+            emergency_stop(&devices);
+            continue;
+        }
+
+        // 11. Select active line command for RouteExecutor
+        LineControlCommand cappedLineCmd = {0};
+        LineControlCommand scanCmd = {0};
+        LineControlCommand fallbackCmd = {0};
         LineControlCommand recoveryCommand = {0};
-        if (lineRecoveryActive) {
-            double recoveryPhase = fmod(lineRecoveryElapsedSeconds * 1000.0, 600.0);
+
+        if (scanningJunction) {
+            double scanDist = odometry.pose.distance_mm - junctionAnalyzer.start_distance_mm;
+            double remaining_mm = fmax(
+                0.0,
+                junctionAnalyzer.target_advance_mm - scanDist - JUNCTION_BRAKE_LEAD_MM
+            );
+
+            // In Speed-Run, if next action is physically STRAIGHT, blast right through!
+            // Otherwise follow smooth braking profile so axle lands cleanly on (X_J, Y_J).
+            double straightScanSpeed = thinLineMode
+                ? MOTION_THIN_LINE_RETURN_M_S
+                : MOTION_SPEED_RUN_CRUISE_M_S;
+            double vProfile = speed_run_next_junction_is_straight(
+                                  &g_navigation,
+                                  odometry.pose.heading_rad)
+                ? straightScanSpeed
+                : fmax(
+                      MOTION_JUNCTION_MIN_APPROACH_M_S,
+                      sqrt(2.0 * JUNCTION_CENTER_BRAKE_ACCEL_M_S2 * (remaining_mm / 1000.0))
+                  );
+
+            // Follow the black line actively once past the cross-bar ONLY when aligned
+            // with our heading (low preview angle), so a 45° diagonal crossing a vertical
+            // line does not steer onto the angled side branch during scan!
+            bool noSideYet =
+                (junctionAnalyzer.left_hits[ROW_FRONT] + junctionAnalyzer.left_hits[ROW_MIDDLE] < 3) &&
+                (junctionAnalyzer.right_hits[ROW_FRONT] + junctionAnalyzer.right_hits[ROW_MIDDLE] < 3);
+            bool straightLineVisible =
+                (scanDist >= 48.0 || (scanDist >= 25.0 && noSideYet)) &&
+                !junctionAnalyzer.ring_near_arc_seen &&
+                lineCommand.valid &&
+                !lineCommand.used_fallback &&
+                intersectionObservation.activeCount[ROW_MIDDLE] <= 4 &&
+                fabs(lineCommand.lateral_error_mm) <= (noSideYet ? 14.0 : 6.0) &&
+                fabs(lineCommand.preview_error_mm) <= (noSideYet ? 14.0 : 6.0);
+
+            if (straightLineVisible) {
+                scanCmd = lineCommand;
+                scanCmd.speed_limit_m_s = vProfile;
+            } else {
+                scanCmd = build_heading_hold_command(
+                    junctionAnalyzer.locked_heading_rad,
+                    odometry.pose.heading_rad,
+                    vProfile
+                );
+            }
+            activeLineCommand = &scanCmd;
+        } else if (probingGap) {
+            scanCmd = build_heading_hold_command(
+                gapProbeHeading,
+                odometry.pose.heading_rad,
+                GAP_PROBE_SPEED_M_S
+            );
+            activeLineCommand = &scanCmd;
+        } else if (lineRecoveryActive) {
+            double recoveryPhase = fmod(lineRecoveryElapsedSeconds * 1000.0, 900.0);
             bool middleLineCandidate =
                 lineCommand.valid &&
                 lineEstimates.rows[ROW_MIDDLE].valid &&
                 !lineEstimates.rows[ROW_MIDDLE].ambiguous &&
                 lineEstimates.rows[ROW_MIDDLE].cluster_count == 1;
-            const LineEstimate *rearEstimate =
-                &lineEstimates.rows[ROW_REAR];
-            bool rearLineCandidate =
-                rearEstimate->valid && !rearEstimate->ambiguous &&
-                rearEstimate->cluster_count == 1 &&
-                isfinite(rearEstimate->position_mm);
+
             recoveryCommand.valid = true;
             recoveryCommand.used_fallback = true;
             recoveryCommand.recovery_mode = true;
-            recoveryCommand.recovery_reverse = !middleLineCandidate;
+            recoveryCommand.recovery_reverse = false;
             recoveryCommand.angular_velocity_rad_s = middleLineCandidate
                 ? lineCommand.angular_velocity_rad_s
-                : (rearLineCandidate
-                       ? -LINE_KP * rearEstimate->position_mm
-                       : (recoveryPhase < 120.0
-                              ? lineRecoveryInitialDirection *
-                                LINE_RECOVERY_ANGULAR_RAD_S
-                              : -lineRecoveryInitialDirection *
-                                LINE_RECOVERY_ANGULAR_RAD_S));
+                : (recoveryPhase < 350.0
+                       ? lineRecoveryInitialDirection * LINE_RECOVERY_ANGULAR_RAD_S
+                       : -lineRecoveryInitialDirection * LINE_RECOVERY_ANGULAR_RAD_S);
             activeLineCommand = &recoveryCommand;
-        }
-        if (scanningJunction || junctionCandidateActive) {
-            /* Keep the incoming cardinal heading while the front sensor row
-               crosses the junction.  Plan speed from remaining distance so
-               the drive axle, rather than the forward sensor row, reaches
-               the junction center before the pivot. */
-            double scanStartDistance = scanningJunction
-                ? junctionAnalyzer.start_distance_mm
-                : junctionCandidateStartDistance;
-            double scanDistance = fmax(
-                0.0,
-                odometry.pose.distance_mm - scanStartDistance);
-            double remainingDistance_mm =
-                JUNCTION_SCAN_DISTANCE_MM - scanDistance;
-            if (remainingDistance_mm < 0.0)
-                remainingDistance_mm = 0.0;
-            double scanSpeed = sqrt(
-                2.0 * MOTION_MAX_DECEL_M_S2 *
-                remainingDistance_mm / 1000.0);
-            if (scanSpeed > MOTION_CRUISE_SPEED_M_S)
-                scanSpeed = MOTION_CRUISE_SPEED_M_S;
-
-            double headingError = normalize_angle_rad(
-                junctionScanHeading_rad - odometry.pose.heading_rad);
-            double headingCorrection =
-                JUNCTION_HEADING_KP * headingError -
-                JUNCTION_HEADING_KD *
-                    odometry.pose.angular_velocity_rad_s;
-
-            recoveryCommand.valid = true;
-            recoveryCommand.used_fallback = true;
-            recoveryCommand.recovery_mode = false;
-            recoveryCommand.speed_override = true;
-            recoveryCommand.target_linear_velocity_m_s = scanSpeed;
-            recoveryCommand.lateral_error_mm = 0.0;
-            recoveryCommand.preview_error_mm = 0.0;
-            recoveryCommand.angular_velocity_rad_s = clamp_value(
-                headingCorrection,
-                -JUNCTION_HEADING_MAX_ANGULAR_RAD_S,
-                JUNCTION_HEADING_MAX_ANGULAR_RAD_S);
-            activeLineCommand = &recoveryCommand;
-        }
-        else if (straightDepartureActive) {
+        } else if (routeExecutor.state == ROUTE_STATE_FOLLOWING_EDGE) {
             if (lineCommand.valid) {
-                straightDepartureActive = false;
-                printf("OUTGOING LINE ACQUIRED\n");
-                printf("EDGE FOLLOWING STARTED\n");
-            } else if (lastValidLineCommand.valid &&
-                       odometry.pose.distance_mm -
-                       straightDepartureStartDistance <=
-                       TURN_ACQUIRE_MAX_DISTANCE_MM) {
-                activeLineCommand = &lastValidLineCommand;
+                cappedLineCmd = lineCommand;
+                if (g_navigation.mode == NAV_MODE_SPEED_RUN) {
+                    double traveled =
+                        odometry.pose.distance_mm - previousNodeUnsignedDistance;
+                    double cap = compute_speed_run_speed_cap(
+                        &g_navigation,
+                        traveled,
+                        odometry.pose.heading_rad
+                    );
+                    if (thinLineMode && (cap <= 0.0 || cap > MOTION_THIN_LINE_RETURN_M_S)) {
+                        cap = MOTION_THIN_LINE_RETURN_M_S;
+                    }
+                    // Additional safety: if lateral error is significant, force
+                    // the speed down aggressively so the robot can re-center on
+                    // the line before the next junction. Start reducing at small
+                    // errors (0.10x scale), reach junction approach speed at
+                    // 0.30x scale, and minimum speed at full error scale.
+                    double errorFactor = fabs(lineCommand.lateral_error_mm) /
+                        MOTION_ERROR_FULL_SCALE_MM;
+                    if (errorFactor > 0.10) {
+                        // Progressive slowdown: 0.10x → near cruise, 0.30x → junction approach,
+                        // 1.00x → minimum speed. Prevents blowing past junctions while off-line.
+                        double slowdownFactor =
+                            1.0 - clamp_double(
+                                (errorFactor - 0.10) / 0.90,
+                                0.0,
+                                0.85
+                            );
+                        double safeCap =
+                            MOTION_SPEED_RUN_CRUISE_M_S * slowdownFactor;
+                        safeCap = fmax(
+                            safeCap,
+                            MOTION_SPEED_RUN_JUNCTION_APPROACH_M_S
+                        );
+                        if (errorFactor > 0.30) {
+                            // Beyond 0.30x error, force down to junction approach or below
+                            safeCap = MOTION_SPEED_RUN_JUNCTION_APPROACH_M_S *
+                                (1.0 - clamp_double(
+                                    (errorFactor - 0.30) / 0.70,
+                                    0.0,
+                                    0.85
+                                ));
+                            safeCap = fmax(safeCap, MOTION_MIN_SPEED_M_S);
+                        }
+                        cap = fmin(cap, safeCap);
+                    }
+                    if (cap > 0.0)
+                        cappedLineCmd.speed_limit_m_s = cap;
+                } else if (thinLineMode) {
+                    cappedLineCmd.speed_limit_m_s = MOTION_THIN_LINE_EXPLORE_M_S;
+                }
+                activeLineCommand = &cappedLineCmd;
             } else {
-                printf("JUNCTION DEPARTURE FAILED: LINE ACQUISITION TIMEOUT\n");
-                straightDepartureActive = false;
-                holdForInspection = true;
-                printf("ROUTE EXECUTOR RESET: reason=STRAIGHT_DEPARTURE_TIMEOUT\n");
-                route_executor_reset(&routeExecutor);
+                // Deadlock-free momentary line-loss guard
+                if (insideMarkerZone || junctionLockoutActive) {
+                    fallbackCmd.valid = true;
+                    fallbackCmd.speed_limit_m_s = MOTION_MIN_SPEED_M_S;
+                    fallbackCmd.lateral_error_mm = lastValidLineCommand.lateral_error_mm;
+                    fallbackCmd.angular_velocity_rad_s =
+                        lastValidLineCommand.valid &&
+                        fabs(lastValidLineCommand.lateral_error_mm) > 5.0
+                            ? clamp_double(
+                                  LINE_KP * lastValidLineCommand.lateral_error_mm,
+                                  -3.0,
+                                  3.0
+                              )
+                            : build_heading_hold_command(
+                                  nearest_cardinal_rad(odometry.pose.heading_rad),
+                                  odometry.pose.heading_rad,
+                                  MOTION_MIN_SPEED_M_S
+                              ).angular_velocity_rad_s;
+                } else {
+                    // Brief debounce frames before gap/dead-end confirmation: hold exact current heading
+                    fallbackCmd = build_heading_hold_command(
+                        odometry.pose.heading_rad,
+                        odometry.pose.heading_rad,
+                        MOTION_MIN_SPEED_M_S
+                    );
+                }
+                activeLineCommand = &fallbackCmd;
             }
         }
 
-        if (lineRecoveryActive &&
-            (lineRecoveryElapsedSeconds * 1000.0 >= LINE_RECOVERY_MAX_DURATION_MS ||
-             odometry.pose.distance_mm - lineRecoveryStartDistance >=
-                 LINE_RECOVERY_MAX_DISTANCE_MM)) {
-            lineRecoveryActive = false;
-            holdForInspection = true;
-            printf("LINE RECOVERY FAILED: bounded search exhausted\n");
-            printf("ROUTE EXECUTOR RESET: reason=LINE_RECOVERY_FAILED\n");
-            route_executor_reset(&routeExecutor);
-        }
-
+        // 12. Execute route motion / fast in-place pivot
         RouteExecutionState stateBeforeUpdate = routeExecutor.state;
         RouteExecutionOutput routeOutput = {0};
+
         bool motorUpdateValid = route_executor_update(
-            &routeExecutor, &devices, &lineEstimates, activeLineCommand,
-            false, dt_seconds, &routeOutput);
+            &routeExecutor,
+            &devices,
+            &lineEstimates,
+            activeLineCommand,
+            false,
+            dt_seconds,
+            &routeOutput
+        );
+
         wheelCommand = routeOutput.wheels;
         motionCommand.line_tracking = routeOutput.line_tracking;
-        motionCommand.linear_velocity_m_s =
-            routeOutput.target_linear_velocity_m_s;
-        motionCommand.angular_velocity_rad_s =
-            routeOutput.target_angular_velocity_rad_s;
+        motionCommand.linear_velocity_m_s = routeOutput.target_linear_velocity_m_s;
+        motionCommand.angular_velocity_rad_s = routeOutput.target_angular_velocity_rad_s;
 
-        if (stateBeforeUpdate == ROUTE_STATE_TURNING &&
-            routeExecutor.state == ROUTE_STATE_FOLLOWING_EDGE) {
+        if (
+            stateBeforeUpdate == ROUTE_STATE_TURNING &&
+            routeExecutor.state == ROUTE_STATE_FOLLOWING_EDGE
+        ) {
+            if (g_navigation.pending_traversal) {
+                maze_mapper_set_exit_heading(
+                    &g_navigation.map,
+                    g_navigation.pending_from_node,
+                    g_navigation.pending_departure_direction,
+                    odometry.pose.heading_rad
+                );
+            }
             intersection_tracker_init(&intersectionTracker);
+            line_controller_reset(&lineController);
             scanningJunction = false;
+            probingGap = false;
             junctionLockoutActive = true;
             junctionLockoutStartDistance = odometry.pose.distance_mm;
             junctionLockoutNormalFrames = 0;
-            line_controller_reset(&lineController);
-            printf("JUNCTION LOCKOUT ACTIVE: start=%.1f mm clearance=%.1f mm\n",
-                   junctionLockoutStartDistance,
-                   JUNCTION_CLEARANCE_DISTANCE_MM);
-            printf("OUTGOING LINE ACQUIRED\n");
-            printf("EDGE FOLLOWING STARTED\n");
+            if (markerDepartureActive ||
+                g_navigation.pending_from_node == g_navigation.root_node) {
+                markerDepartureActive = true;
+                markerDepartureDistance = odometry.pose.distance_mm;
+            }
+            printf("TURN COMPLETE; LINE LOCKED — EDGE FOLLOWING STARTED\n");
         }
 
         if (routeExecutor.state != lastRouteState) {
-            printf("ROUTE STATE: %d -> %d\n",
-                   lastRouteState, routeExecutor.state);
-            if (routeExecutor.state == ROUTE_STATE_ARRIVED)
-                printf("NEXT NODE CONFIRMED\n");
+            printf("ROUTE STATE: %d -> %d\n", lastRouteState, routeExecutor.state);
             lastRouteState = routeExecutor.state;
         }
         if (routeExecutor.turnController.state != lastTurnState) {
-            printf("TURN STATE: %d -> %d\n",
-                   lastTurnState, routeExecutor.turnController.state);
-            if (routeExecutor.turnController.state == TURN_STATE_PIVOTING)
-                printf("TURN STARTED\n");
-            if (routeExecutor.turnController.state == TURN_STATE_COMPLETE)
-                printf("TURN COMPLETE; LINE REACQUIRED\n");
+            if (routeExecutor.turnController.state == TURN_STATE_PIVOTING) {
+                printf("TURN STARTED (dir=%d target=%.2f rad R=%.1f mm imu=%d)\n",
+                       routeExecutor.turnController.direction,
+                       routeExecutor.turnController.target_angle_rad,
+                       routeExecutor.turnController.turn_radius_mm,
+                       routeExecutor.turnController.using_imu ? 1 : 0);
+            }
             lastTurnState = routeExecutor.turnController.state;
         }
 
-
-        // ==================================
-        // 9. SAFETY FALLBACK
-        // ==================================
-
-        if ((!motorUpdateValid || routeOutput.failed) &&
-            !routeFailureLogged) {
+        // 13. Safety fallback
+        if ((!motorUpdateValid || routeOutput.failed) && !routeFailureLogged) {
             routeFailureLogged = true;
-
+            holdForInspection = true;
             emergency_stop(&devices);
-
-            fprintf(
-                stderr,
-                "ROUTE EXECUTION FAILED: motors stopped.\n"
-            );
+            fprintf(stderr, "ROUTE EXECUTION FAILED: motors stopped.\n");
         }
 
-
-        // ==================================
-        // 10. PERIODIC DEBUG INFORMATION
-        // ==================================
-
-        if (
-            stepCounter %
-            DEBUG_INTERVAL_STEPS == 0
-        ) {
-
-            const RobotPose *currentPose =
-                odometry_get_pose(&odometry);
-
-
+        // 14. Periodic status log
+        if (stepCounter % DEBUG_INTERVAL_STEPS == 0) {
+            const RobotPose *currentPose = odometry_get_pose(&odometry);
             if (currentPose != NULL) {
-
                 print_robot_status(
                     stepCounter,
-                    &sensorFrame,
                     &lineEstimates,
                     &lineCommand,
                     &motionCommand,
                     &wheelCommand,
                     currentPose,
-                    holdForInspection
+                    holdForInspection || missionComplete
                 );
             }
         }
     }
 
-
-    // ======================================
-    // STOP MOTORS BEFORE EXIT
-    // ======================================
-
     emergency_stop(&devices);
 
-
-    printf("\n");
+    printf("\n============================================\n");
+    printf(" CONTROLLER SHUTDOWN\n");
     printf("============================================\n");
-    printf(" CONTROLLER SHUTDOWN                       \n");
-    printf("============================================\n");
-
 
     wb_robot_cleanup();
 
-
     return 0;
 }
-
-// ==========================================
-// MODULE IMPLEMENTATION INCLUDES
-// Unity Build - No Makefile Modification
-// ==========================================
-
-#include "robot_devices.c"
-
-#define clamp_value sensors_clamp_value
-#include "sensors.c"
-#undef clamp_value
-
-#include "line_estimator.c"
-#include "intersection_detector.c"
-#include "intersection_tracker.c"
-#include "junction_analyzer.c"
-#include "maze_mapper.c"
-#include "odometry.c"
-
-#define clamp_value line_controller_clamp_value
-#include "line_controller.c"
-#undef clamp_value
-
-#define clamp_value motion_planner_clamp_value
-#include "motion_planner.c"
-#undef clamp_value
-
-#include "motor_control.c"
-#include "maze_solver.c"
-#include "maze_solver_dfs.c"
-#include "maze_solver_tremaux.c"
-
-#define get_relative_direction path_planner_get_relative_direction
-#include "path_planner.c"
-#undef get_relative_direction
-
-#include "navigation.c"
-
-#define clamp_value turn_controller_clamp_value
-#include "turn_controller.c"
-#undef clamp_value
-
-#include "route_executor.c"
-
-#define get_relative_direction route_memory_get_relative_direction
-#include "route_memory.c"
-#undef get_relative_direction

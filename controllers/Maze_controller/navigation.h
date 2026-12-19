@@ -1,4 +1,3 @@
-
 #ifndef NAVIGATION_H
 #define NAVIGATION_H
 
@@ -55,7 +54,7 @@ typedef struct {
     // One event when a node is confirmed
     bool node_confirmed;
 
-    // Current global position
+    // Current global position (wheel axle at node center)
     double x_mm;
     double y_mm;
 
@@ -68,7 +67,7 @@ typedef struct {
     // Distance since previous confirmed node
     double distance_from_previous_mm;
 
-    // Goal detection supplied by another module
+    // Goal detection supplied by sensor analysis
     bool goal_detected;
 
 } NavigationObservation;
@@ -88,6 +87,8 @@ typedef struct {
     uint16_t current_node;
 
     bool new_node_created;
+
+    bool goal_noted;
 
     // Decision from DFS, Tremaux or path planner
     MazeSolverDecision decision;
@@ -110,7 +111,6 @@ typedef struct {
 
     // Exploration strategies
     MazeDfsSolver dfs;
-
     MazeTremauxSolver tremaux;
 
     // Optimized route
@@ -119,19 +119,20 @@ typedef struct {
     // Current position in maze graph
     uint16_t root_node;
     uint16_t current_node;
-
     MazeDirection current_heading;
 
     bool has_current_node;
     bool root_is_virtual;
 
+    // Goal tracking during exploration
+    bool goal_found;
+    uint16_t goal_node;
+    bool continue_exploration_after_goal;
+
     // Previous movement information
     bool pending_traversal;
-
     uint16_t pending_from_node;
-
     MazeDirection pending_departure_direction;
-
     double pending_distance_mm;
 
     // Speed-run progress
@@ -165,13 +166,18 @@ bool navigation_update(
 
 
 // ==========================================
-// OPTIMIZED ROUTE
+// OPTIMIZED ROUTE & SPEED-RUN LAUNCH
 // ==========================================
 
 bool navigation_plan_speed_run(
     Navigation *navigation,
     uint16_t goalNode,
     PathCostMode costMode
+);
+
+bool navigation_get_next_speed_run_decision(
+    Navigation *navigation,
+    NavigationOutput *output
 );
 
 
@@ -189,13 +195,16 @@ const PathPlan *navigation_get_route(
 
 
 // ==========================================
-// CONVERT ODOMETRY HEADING
-// TO CARDINAL MAZE DIRECTION
+// CONVERT ODOMETRY HEADING TO CARDINAL
 // ==========================================
 
 bool navigation_heading_from_odom(
     double heading_rad,
     MazeDirection *direction
+);
+
+double navigation_cardinal_to_odom_rad(
+    MazeDirection direction
 );
 
 

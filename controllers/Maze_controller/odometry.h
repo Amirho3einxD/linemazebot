@@ -1,4 +1,3 @@
-
 #ifndef ODOMETRY_H
 #define ODOMETRY_H
 
@@ -13,22 +12,26 @@
 
 typedef struct {
 
-    // Global position in millimeters
+    // Global position of the wheel axle midpoint in millimeters
     double x_mm;
     double y_mm;
 
     // Heading in radians
-    // 0 = +X (forward)
-    // Positive = counterclockwise (left)
-
+    // 0 = +X (East), +PI/2 = +Y (North), +/-PI = -X (West), -PI/2 = -Y (South)
     double heading_rad;
 
-    // Accumulated center travel distance
+    // Accumulated unsigned travel distance (mm)
     double distance_mm;
+
+    // Signed forward displacement accumulated since start (mm)
+    double signed_distance_mm;
 
     // Estimated velocities
     double linear_velocity_mm_s;
     double angular_velocity_rad_s;
+
+    // True if IMU gyro provided the latest heading update
+    bool using_imu_heading;
 
 } RobotPose;
 
@@ -41,7 +44,7 @@ typedef struct {
 
     bool initialized;
 
-    // Previous encoder readings
+    // Previous encoder readings (rad)
     double previous_left_encoder;
     double previous_right_encoder;
 
@@ -65,13 +68,29 @@ bool odometry_init(
 
 
 // ==========================================
-// POSITION UPDATE
+// POSITION UPDATE (ENCODERS + ICM-42688 GYRO)
 // ==========================================
 
 bool odometry_update(
     Odometry *odometry,
     const RobotDevices *devices,
     double dt_seconds
+);
+
+
+// ==========================================
+// CORRIDOR HEADING & LOOP-CLOSURE CORRECTION
+// ==========================================
+
+void odometry_blend_heading_toward_cardinal(
+    Odometry *odometry,
+    double alpha
+);
+
+void odometry_correct_position(
+    Odometry *odometry,
+    double x_mm,
+    double y_mm
 );
 
 

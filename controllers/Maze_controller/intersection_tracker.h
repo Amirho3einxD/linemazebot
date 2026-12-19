@@ -43,6 +43,9 @@ typedef struct {
     uint32_t totalBranchEvents;
     uint32_t totalLostEvents;
 
+    // Adaptive confirmation threshold (5 normal/curves, 2 on razor-thin 5-10mm lines)
+    int branchConfirmFrames;
+
 } IntersectionTracker;
 
 
@@ -71,6 +74,11 @@ typedef struct {
 
 void intersection_tracker_init(
     IntersectionTracker *tracker
+);
+
+void intersection_tracker_set_branch_confirm_frames(
+    IntersectionTracker *tracker,
+    int confirmFrames
 );
 
 bool intersection_tracker_update(

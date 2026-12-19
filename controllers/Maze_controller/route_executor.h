@@ -1,4 +1,3 @@
-
 #ifndef ROUTE_EXECUTOR_H
 #define ROUTE_EXECUTOR_H
 
@@ -89,10 +88,24 @@ typedef struct {
 
 
 // ==========================================
-// INITIALIZATION
+// INITIALIZATION & CONFIG
 // ==========================================
 
 void route_executor_init(
+    RouteExecutor *executor
+);
+
+void route_executor_set_cruise_speed(
+    RouteExecutor *executor,
+    double cruiseSpeed_m_s
+);
+
+
+// ==========================================
+// MARK EDGE ARRIVED WITHOUT HARSH STOP
+// ==========================================
+
+bool route_executor_mark_arrived(
     RouteExecutor *executor
 );
 
@@ -104,6 +117,26 @@ void route_executor_init(
 bool route_executor_start(
     RouteExecutor *executor,
     const MazeSolverDecision *decision
+);
+
+bool route_executor_start_with_heading(
+    RouteExecutor *executor,
+    const MazeSolverDecision *decision,
+    double currentHeading_rad
+);
+
+bool route_executor_start_turn_arc(
+    RouteExecutor *executor,
+    const MazeSolverDecision *decision,
+    double currentHeading_rad,
+    double turnRadius_mm
+);
+
+bool route_executor_start_exact_turn(
+    RouteExecutor *executor,
+    const MazeSolverDecision *decision,
+    TurnDirection turnDirection,
+    double targetAngle_rad
 );
 
 

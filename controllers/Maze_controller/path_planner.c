@@ -300,18 +300,14 @@ bool path_planner_find_route(
 
 
     // ======================================
-    // DIJKSTRA ARRAYS
+    // DIJKSTRA ARRAYS (STATIC FOR MCU STACK SAFETY)
     // ======================================
 
-    double distances[PATH_STATE_COUNT];
-
-    bool visited[PATH_STATE_COUNT];
-
-    int previousState[PATH_STATE_COUNT];
-
-    int16_t previousEdge[PATH_STATE_COUNT];
-
-    uint8_t previousDirection[PATH_STATE_COUNT];
+    static double distances[PATH_STATE_COUNT];
+    static bool visited[PATH_STATE_COUNT];
+    static int previousState[PATH_STATE_COUNT];
+    static int16_t previousEdge[PATH_STATE_COUNT];
+    static uint8_t previousDirection[PATH_STATE_COUNT];
 
 
     for (int i = 0; i < PATH_STATE_COUNT; i++) {
@@ -548,10 +544,10 @@ bool path_planner_find_route(
 
 
     // ======================================
-    // RECONSTRUCT ROUTE
+    // RECONSTRUCT ROUTE (STATIC FOR MCU STACK SAFETY)
     // ======================================
 
-    PathStep reverseSteps[MAX_PATH_STEPS];
+    static PathStep reverseSteps[MAX_PATH_STEPS];
 
     int reverseCount = 0;
 

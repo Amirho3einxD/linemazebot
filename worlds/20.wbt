@@ -1,0 +1,41 @@
+#VRML_SIM R2027a utf8
+
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/backgrounds/protos/TexturedBackground.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
+EXTERNPROTO "../protos/MazeCustomField_R2027a.proto"
+EXTERNPROTO "../protos/MazeLineBot_R2027a_v5.proto"
+
+WorldInfo {
+  basicTimeStep 1
+  contactProperties [
+    ContactProperties {
+      material1 "mazeFloor"
+      material2 "mazeTire"
+      coulombFriction [ 1.8 ]
+      bounce 0
+    }
+    ContactProperties {
+      material1 "mazeFloor"
+      material2 "mazeSkid"
+      coulombFriction [ 0.05 ]
+      bounce 0
+    }
+  ]
+}
+Viewpoint {
+  orientation 0.5773502691896258 -0.5773502691896258 -0.5773502691896258 4.188785307179587
+  position 1.9401880337984272e-05 1.9401935202370432e-05 12.86153285993242
+}
+TexturedBackground {
+}
+TexturedBackgroundLight {
+}
+MazeCustomField_R2027a {
+  name "20_field"
+  textureUrl [ "../protos/world3_texture.png" ]
+}
+MazeLineBot_R2027a_v5 {
+  translation -1.700000 -1.400000 0
+  rotation 0 0 1 0.000000
+  controller "Maze_controller"
+}
